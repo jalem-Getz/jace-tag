@@ -1,8 +1,8 @@
 // ============================================================================
-// Jace Tag — Cloudflare Worker + Durable Object
-//   • The Worker serves the game page (static assets) and upgrades /ws requests.
-//   • Each room code maps to ONE GameRoom Durable Object that holds the
-//     authoritative game state and broadcasts snapshots over WebSockets.
+// Jace Tag — Cloudflare Worker + Durable Object (v2)
+//   • The Worker serves the game page, upgrades /ws, and exposes /api/scores.
+//   • Each room code maps to ONE GameRoom Durable Object (authoritative state).
+//   • A singleton GameRoom instance named "__scores__" stores the last-10 board.
 // ============================================================================
 
 const WORLD = { w: 1600, h: 1000 };
@@ -10,14 +10,14 @@ const TICK_MS = 50;                 // 20 ticks per second
 const DT = TICK_MS / 1000;
 const PLAYER_R = 26;
 const BASE_SPEED = 270;             // world units per second
-const TAG_DIST = PLAYER_R * 2;      // how close to tag
+const IT_SPEED_MULT = 1.10;         // "it" / taggers move 10% faster
+const TAG_DIST = PLAYER_R * 2;
 const UNFREEZE_DIST = PLAYER_R * 2.2;
 const PICKUP_DIST = PLAYER_R + 18;
-const TAGBACK_MS = 1500;            // no instant tag-backs (classic)
-const MAX_PLAYERS = 8;
+const TAGBACK_MS = 1500;
+const MAX_PLAYERS = 8;              // humans
+const MAX_BOTS = 8;
 
-// Static arena obstacles (world space). Sent to clients so the server stays
-// the single source of truth for the layout.
 const OBSTACLES = [
   { x: 360, y: 290, w: 170, h: 150 },
   { x: 1070, y: 290, w: 170, h: 150 },
@@ -36,16 +36,15 @@ const SPAWN_POINTS = [
   { x: 800, y: 500 },
 ];
 
+const BOT_NAMES = ['BOLT', 'ZAP', 'RUST', 'GIZMO', 'COG', 'BYTE', 'PIXEL', 'NUT'];
+const BOT_COLORS = ['#00e5ff', '#ff5252', '#ffeb3b', '#69f0ae', '#e040fb', '#ff9100', '#40c4ff', '#b2ff59'];
+
 function randCode() {
-  const a = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I confusion
-  let s = '';
-  for (let i = 0; i < 4; i++) s += a[Math.floor(Math.random() * a.length)];
+  const a = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let s = ''; for (let i = 0; i < 4; i++) s += a[Math.floor(Math.random() * a.length)];
   return s;
 }
-function pickType() {
-  const t = ['boost', 'ghost', 'shield'];
-  return t[Math.floor(Math.random() * t.length)];
-}
+function pickType() { const t = ['boost', 'ghost', 'shield']; return t[Math.floor(Math.random() * t.length)]; }
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 // ----------------------------------------------------------------------------
@@ -55,18 +54,19 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    if (url.pathname === '/api/new') {
-      return Response.json({ code: randCode() });
+    if (url.pathname === '/api/new') return Response.json({ code: randCode() });
+
+    if (url.pathname === '/api/scores') {
+      const stub = env.ROOM.get(env.ROOM.idFromName('__scores__'));
+      return stub.fetch(new Request('https://do/__list__'));
     }
 
     if (url.pathname === '/ws') {
       const room = (url.searchParams.get('room') || '').toUpperCase();
       if (!/^[A-Z0-9]{4}$/.test(room)) return new Response('bad room code', { status: 400 });
-      const id = env.ROOM.idFromName(room);
-      return env.ROOM.get(id).fetch(request);
+      return env.ROOM.get(env.ROOM.idFromName(room)).fetch(request);
     }
 
-    // Everything else: static assets (the game page).
     return env.ASSETS.fetch(request);
   },
 };
@@ -78,10 +78,10 @@ export class GameRoom {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.env = env;
-    this.players = new Map();   // id -> player object
-    this.sockets = new Map();   // id -> WebSocket
-    this.state = 'lobby';       // 'lobby' | 'playing' | 'ended'
-    this.mode = 'classic';      // 'classic' | 'freeze' | 'zombie'
+    this.players = new Map();
+    this.sockets = new Map();
+    this.state = 'lobby';
+    this.mode = 'classic';
     this.roundMs = 120000;
     this.timeLeft = 0;
     this.hostId = null;
@@ -89,13 +89,29 @@ export class GameRoom {
     this.loop = null;
     this.powerups = [];
     this.results = null;
+    this.botCount = 0;
+    this.chaos = 50;
   }
 
   async fetch(request) {
+    const url = new URL(request.url);
+
+    // ---- global leaderboard endpoints (used only by the "__scores__" instance) ----
+    if (url.pathname === '/__list__') {
+      const top = (await this.ctx.storage.get('top')) || [];
+      return Response.json(top);
+    }
+    if (url.pathname === '/__record__') {
+      const body = await request.json();
+      let top = (await this.ctx.storage.get('top')) || [];
+      top = (body.entries || []).concat(top).slice(0, 10);
+      await this.ctx.storage.put('top', top);
+      return Response.json({ ok: true });
+    }
+
     if (request.headers.get('Upgrade') !== 'websocket') {
       return new Response('expected websocket', { status: 426 });
     }
-    const url = new URL(request.url);
     this.code = (url.searchParams.get('room') || '').toUpperCase();
 
     const pair = new WebSocketPair();
@@ -104,7 +120,6 @@ export class GameRoom {
 
     const id = crypto.randomUUID();
     this.sockets.set(id, server);
-
     server.addEventListener('message', (ev) => {
       let msg; try { msg = JSON.parse(ev.data); } catch { return; }
       this.onMessage(id, msg);
@@ -113,9 +128,7 @@ export class GameRoom {
     server.addEventListener('close', bye);
     server.addEventListener('error', bye);
 
-    // Tell the new socket who it is + the static world layout.
-    this.sendTo(id, { t: 'welcome', id, world: WORLD, obstacles: OBSTACLES, dur: POWERUP_DUR });
-
+    this.sendTo(id, { t: 'welcome', id, world: WORLD, obstacles: OBSTACLES, dur: POWERUP_DUR, maxBots: MAX_BOTS });
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -123,15 +136,12 @@ export class GameRoom {
     switch (msg.t) {
       case 'join': {
         if (this.state !== 'lobby') { this.sendTo(id, { t: 'inprogress' }); return; }
-        if (this.players.size >= MAX_PLAYERS && !this.players.has(id)) {
-          this.sendTo(id, { t: 'full' });
-          return;
-        }
+        if (this.players.size >= MAX_PLAYERS && !this.players.has(id)) { this.sendTo(id, { t: 'full' }); return; }
         const name = String(msg.name || 'Player').slice(0, 12) || 'Player';
         const color = /^#[0-9a-fA-F]{6}$/.test(msg.color || '') ? msg.color : '#e74c3c';
         const avatar = clamp(parseInt(msg.avatar, 10) || 0, 0, 4);
         const p = this.players.get(id) || this.freshPlayer(id);
-        p.name = name; p.color = color; p.avatar = avatar;
+        p.name = name; p.color = color; p.avatar = avatar; p.human = true;
         this.players.set(id, p);
         if (!this.hostId) this.hostId = id;
         this.broadcastLobby();
@@ -140,82 +150,93 @@ export class GameRoom {
       case 'input': {
         const p = this.players.get(id); if (!p) return;
         let dx = +msg.dx || 0, dy = +msg.dy || 0;
-        const m = Math.hypot(dx, dy);
-        if (m > 1) { dx /= m; dy /= m; }
+        const m = Math.hypot(dx, dy); if (m > 1) { dx /= m; dy /= m; }
         p.in = { dx, dy };
         break;
       }
       case 'start': {
         if (id !== this.hostId || this.state === 'playing') return;
-        if (this.players.size < 2) { this.sendTo(id, { t: 'needplayers' }); return; }
+        const humans = [...this.players.values()].filter(p => p.human).length;
+        const bots = clamp(parseInt(msg.bots, 10) || 0, 0, MAX_BOTS);
+        if (humans < 1 || humans + bots < 2) { this.sendTo(id, { t: 'needplayers' }); return; }
         this.mode = ['classic', 'freeze', 'zombie'].includes(msg.mode) ? msg.mode : 'classic';
         this.roundMs = clamp(parseInt(msg.roundMs, 10) || 120000, 30000, 300000);
+        this.botCount = bots;
+        this.chaos = clamp(parseInt(msg.chaos, 10) || 0, 0, 100);
         this.startGame();
         break;
       }
-      case 'rematch': {
-        if (id !== this.hostId) return;
-        this.toLobby();
-        break;
-      }
+      case 'rematch': { if (id === this.hostId) this.toLobby(); break; }
     }
   }
 
   onClose(id) {
     this.sockets.delete(id);
     this.players.delete(id);
-    if (this.hostId === id) this.hostId = this.players.keys().next().value || null;
-
-    if (this.players.size === 0) {
-      this.stopLoop();
-      this.state = 'lobby';
-      return;
+    if (this.hostId === id) {
+      const nextHuman = [...this.players.entries()].find(([, p]) => p.human);
+      this.hostId = nextHuman ? nextHuman[0] : null;
     }
+    const humans = [...this.players.values()].filter(p => p.human).length;
+    if (humans === 0) { this.stopLoop(); this.removeBots(); this.state = 'lobby'; return; }
     if (this.state === 'lobby' || this.state === 'ended') this.broadcastLobby();
   }
 
   freshPlayer(id) {
     return {
-      id, name: 'Player', color: '#e74c3c', avatar: 0,
+      id, name: 'Player', color: '#e74c3c', avatar: 0, human: true, bot: false,
       x: WORLD.w / 2, y: WORLD.h / 2, in: { dx: 0, dy: 0 },
       isIt: false, role: 'runner', frozen: false,
       fx: { boost: 0, ghost: 0, shield: 0 },
       lockWith: null, lockUntil: 0,
       itMs: 0, aliveMs: 0, freezes: 0,
+      botHeading: Math.random() * Math.PI * 2, botTimer: 0,
     };
   }
+  removeBots() { for (const [id, p] of [...this.players]) if (p.bot) this.players.delete(id); }
 
-  // ---- game lifecycle ----
+  // ---- lifecycle ----
   startGame() {
+    this.removeBots();
+    // add bots
+    for (let i = 0; i < this.botCount; i++) {
+      const b = this.freshPlayer('bot-' + i + '-' + Math.random().toString(36).slice(2, 6));
+      b.bot = true; b.human = false;
+      b.name = BOT_NAMES[i % BOT_NAMES.length];
+      b.color = BOT_COLORS[i % BOT_COLORS.length];
+      this.players.set(b.id, b);
+    }
+
     const list = [...this.players.values()];
-    // spawn spread around the arena
     list.forEach((p, i) => {
       const a = (i / list.length) * Math.PI * 2;
-      p.x = WORLD.w / 2 + Math.cos(a) * 360;
-      p.y = WORLD.h / 2 + Math.sin(a) * 240;
+      p.x = WORLD.w / 2 + Math.cos(a) * 380;
+      p.y = WORLD.h / 2 + Math.sin(a) * 250;
       p.in = { dx: 0, dy: 0 };
       p.isIt = false; p.role = 'runner'; p.frozen = false;
       p.fx = { boost: 0, ghost: 0, shield: 0 };
       p.lockWith = null; p.lockUntil = 0;
       p.itMs = 0; p.aliveMs = 0; p.freezes = 0;
+      p.botHeading = Math.random() * Math.PI * 2; p.botTimer = 0;
     });
 
+    const humans = list.filter(p => p.human);
+    const bots = list.filter(p => p.bot);
+    const rand = (arr) => arr[Math.floor(Math.random() * arr.length)];
+
     if (this.mode === 'classic') {
-      list[Math.floor(Math.random() * list.length)].isIt = true;
+      rand(humans).isIt = true;                       // a human starts as IT
     } else if (this.mode === 'zombie') {
-      list[Math.floor(Math.random() * list.length)].isIt = true; // patient zero
+      (bots.length ? rand(bots) : rand(humans)).isIt = true; // a bot is patient zero if available
     } else if (this.mode === 'freeze') {
-      const taggers = Math.max(1, Math.floor(list.length / 4));
-      const idx = new Set();
-      while (idx.size < taggers) idx.add(Math.floor(Math.random() * list.length));
-      list.forEach((p, i) => { if (idx.has(i)) { p.role = 'tagger'; p.isIt = true; } });
+      const taggerN = Math.max(1, Math.floor(list.length / 4));
+      const pool = humans.length ? humans : list;
+      const chosen = new Set();
+      while (chosen.size < Math.min(taggerN, pool.length)) chosen.add(rand(pool).id);
+      list.forEach(p => { if (chosen.has(p.id)) { p.role = 'tagger'; p.isIt = true; } });
     }
 
-    // powerups
-    this.powerups = SPAWN_POINTS.map((s, i) => ({
-      id: i, x: s.x, y: s.y, type: pickType(), active: true, respawnAt: 0,
-    }));
-
+    this.powerups = SPAWN_POINTS.map((s, i) => ({ id: i, x: s.x, y: s.y, type: pickType(), active: true, respawnAt: 0 }));
     this.state = 'playing';
     this.timeLeft = this.roundMs;
     this.results = null;
@@ -223,34 +244,29 @@ export class GameRoom {
     this.startLoop();
   }
 
-  startLoop() {
-    this.stopLoop();
-    this.loop = setInterval(() => this.tick(), TICK_MS);
-  }
-  stopLoop() {
-    if (this.loop) { clearInterval(this.loop); this.loop = null; }
-  }
+  startLoop() { this.stopLoop(); this.loop = setInterval(() => this.tick(), TICK_MS); }
+  stopLoop() { if (this.loop) { clearInterval(this.loop); this.loop = null; } }
 
   tick() {
     if (this.state !== 'playing') return;
     const now = Date.now();
     this.timeLeft -= TICK_MS;
-
     const list = [...this.players.values()];
 
-    // move + collide
+    // bot brains
+    for (const p of list) if (p.bot && !p.frozen) this.botThink(p, list, now);
+
+    // move + collide ("it"/taggers are 10% faster)
     for (const p of list) {
-      const speed = BASE_SPEED * (p.fx.boost > now ? 1.65 : 1);
-      if (!p.frozen) {
-        p.x += p.in.dx * speed * DT;
-        p.y += p.in.dy * speed * DT;
-      }
+      const chaser = p.isIt || p.role === 'tagger';
+      const speed = BASE_SPEED * (p.fx.boost > now ? 1.65 : 1) * (chaser ? IT_SPEED_MULT : 1);
+      if (!p.frozen) { p.x += p.in.dx * speed * DT; p.y += p.in.dy * speed * DT; }
       p.x = clamp(p.x, PLAYER_R, WORLD.w - PLAYER_R);
       p.y = clamp(p.y, PLAYER_R, WORLD.h - PLAYER_R);
       this.resolveObstacles(p);
     }
 
-    // powerup pickups + respawns
+    // powerups
     for (const pu of this.powerups) {
       if (pu.active) {
         for (const p of list) {
@@ -261,16 +277,13 @@ export class GameRoom {
             break;
           }
         }
-      } else if (now >= pu.respawnAt) {
-        pu.active = true; pu.type = pickType();
-      }
+      } else if (now >= pu.respawnAt) { pu.active = true; pu.type = pickType(); }
     }
 
     // tagging
     const immune = (p) => p.fx.shield > now;
     if (this.mode === 'classic') {
-      const its = list.filter(p => p.isIt);
-      for (const it of its) {
+      for (const it of list.filter(p => p.isIt)) {
         for (const t of list) {
           if (t === it || t.isIt || immune(t)) continue;
           if (it.lockWith === t.id && now < it.lockUntil) continue;
@@ -278,34 +291,24 @@ export class GameRoom {
             it.isIt = false; t.isIt = true;
             it.lockWith = t.id; it.lockUntil = now + TAGBACK_MS;
             t.lockWith = it.id; t.lockUntil = now + TAGBACK_MS;
-            this.broadcast({ t: 'tag', who: t.name });
-            break;
+            this.broadcast({ t: 'tag', who: t.name }); break;
           }
         }
       }
     } else if (this.mode === 'zombie') {
-      const zombies = list.filter(p => p.isIt);
-      for (const z of zombies) {
+      for (const z of list.filter(p => p.isIt)) {
         for (const t of list) {
           if (t.isIt || immune(t)) continue;
-          if (Math.hypot(z.x - t.x, z.y - t.y) < TAG_DIST) {
-            t.isIt = true;
-            this.broadcast({ t: 'tag', who: t.name, zombie: true });
-          }
+          if (Math.hypot(z.x - t.x, z.y - t.y) < TAG_DIST) { t.isIt = true; this.broadcast({ t: 'tag', who: t.name, zombie: true }); }
         }
       }
     } else if (this.mode === 'freeze') {
-      const taggers = list.filter(p => p.role === 'tagger');
-      for (const tg of taggers) {
+      for (const tg of list.filter(p => p.role === 'tagger')) {
         for (const r of list) {
           if (r.role === 'tagger' || r.frozen || immune(r)) continue;
-          if (Math.hypot(tg.x - r.x, tg.y - r.y) < TAG_DIST) {
-            r.frozen = true; tg.freezes++;
-            this.broadcast({ t: 'tag', who: r.name, freeze: true });
-          }
+          if (Math.hypot(tg.x - r.x, tg.y - r.y) < TAG_DIST) { r.frozen = true; tg.freezes++; this.broadcast({ t: 'tag', who: r.name, freeze: true }); }
         }
       }
-      // runners free their frozen friends
       for (const f of list) {
         if (!f.frozen) continue;
         for (const r of list) {
@@ -322,38 +325,51 @@ export class GameRoom {
       else if (this.mode === 'freeze') { if (p.role === 'runner' && !p.frozen) p.aliveMs += TICK_MS; }
     }
 
-    // win conditions
+    // win conditions (human-centric so bots just add chaos)
     let over = this.timeLeft <= 0;
-    if (this.mode === 'zombie' && list.every(p => p.isIt)) over = true;
-    if (this.mode === 'freeze' && list.filter(p => p.role === 'runner').every(p => p.frozen)
-        && list.some(p => p.role === 'runner')) over = true;
+    const humanRunners = list.filter(p => p.human && (this.mode !== 'freeze' || p.role === 'runner'));
+    if (this.mode === 'zombie' && humanRunners.length && humanRunners.every(p => p.isIt)) over = true;
+    if (this.mode === 'freeze' && humanRunners.length && humanRunners.every(p => p.frozen)) over = true;
     if (over) { this.endGame(); return; }
 
     this.broadcastState();
   }
 
+  botThink(b, list, now) {
+    const c = this.chaos / 100;
+    b.botTimer -= DT;
+    const chaser = b.isIt || b.role === 'tagger';
+    if (b.botTimer <= 0) {
+      b.botTimer = (1.3 - c * 1.05) * (0.5 + Math.random());
+      if (chaser) {
+        let tgt = null, best = 1e9;
+        for (const o of list) {
+          if (o === b) continue;
+          if (b.role === 'tagger') { if (o.role === 'tagger' || o.frozen) continue; }
+          else if (o.isIt) continue;
+          const d = Math.hypot(o.x - b.x, o.y - b.y);
+          if (d < best) { best = d; tgt = o; }
+        }
+        b.botHeading = tgt ? Math.atan2(tgt.y - b.y, tgt.x - b.x) : Math.random() * Math.PI * 2;
+      } else {
+        b.botHeading = Math.random() * Math.PI * 2;
+      }
+    }
+    b.botHeading += (Math.random() - 0.5) * c * 2.4 * DT; // jitter scales with chaos
+    b.in = { dx: Math.cos(b.botHeading), dy: Math.sin(b.botHeading) };
+    if (c > 0.55 && Math.random() < 0.03 * c) b.fx.boost = Math.max(b.fx.boost, now + 500); // chaotic dashes
+  }
+
   resolveObstacles(p) {
     for (const o of OBSTACLES) {
-      const nx = clamp(p.x, o.x, o.x + o.w);
-      const ny = clamp(p.y, o.y, o.y + o.h);
-      const dx = p.x - nx, dy = p.y - ny;
-      const d2 = dx * dx + dy * dy;
+      const nx = clamp(p.x, o.x, o.x + o.w), ny = clamp(p.y, o.y, o.y + o.h);
+      const dx = p.x - nx, dy = p.y - ny, d2 = dx * dx + dy * dy;
       if (d2 < PLAYER_R * PLAYER_R) {
-        const d = Math.sqrt(d2) || 0.0001;
-        const push = PLAYER_R - d;
         if (d2 === 0) {
-          // center inside rect: push out the nearest edge
-          const left = p.x - o.x, right = o.x + o.w - p.x;
-          const top = p.y - o.y, bot = o.y + o.h - p.y;
-          const m = Math.min(left, right, top, bot);
-          if (m === left) p.x = o.x - PLAYER_R;
-          else if (m === right) p.x = o.x + o.w + PLAYER_R;
-          else if (m === top) p.y = o.y - PLAYER_R;
-          else p.y = o.y + o.h + PLAYER_R;
-        } else {
-          p.x += (dx / d) * push;
-          p.y += (dy / d) * push;
-        }
+          const l = p.x - o.x, r = o.x + o.w - p.x, t = p.y - o.y, bo = o.y + o.h - p.y, m = Math.min(l, r, t, bo);
+          if (m === l) p.x = o.x - PLAYER_R; else if (m === r) p.x = o.x + o.w + PLAYER_R;
+          else if (m === t) p.y = o.y - PLAYER_R; else p.y = o.y + o.h + PLAYER_R;
+        } else { const d = Math.sqrt(d2); p.x += (dx / d) * (PLAYER_R - d); p.y += (dy / d) * (PLAYER_R - d); }
       }
     }
   }
@@ -362,68 +378,55 @@ export class GameRoom {
     this.stopLoop();
     this.state = 'ended';
     const list = [...this.players.values()];
+    const sec = (ms) => Math.round(ms / 1000);
     let rows;
-
     if (this.mode === 'classic') {
-      rows = list.map(p => ({ p, score: -p.itMs, stat: 'IT for ' + (p.itMs / 1000).toFixed(0) + 's' }));
+      rows = list.map(p => { const pts = Math.max(0, sec(this.roundMs - p.itMs)); return { p, pts, score: -p.itMs, stat: 'IT for ' + sec(p.itMs) + 's' }; });
       rows.sort((a, b) => b.score - a.score);
     } else if (this.mode === 'zombie') {
-      rows = list.map(p => ({
-        p, score: p.aliveMs + (!p.isIt ? 1e9 : 0),
-        stat: p.isIt ? 'turned — survived ' + (p.aliveMs / 1000).toFixed(0) + 's'
-                     : 'SURVIVED ' + (p.aliveMs / 1000).toFixed(0) + 's',
-      }));
+      rows = list.map(p => { const pts = sec(p.aliveMs) + (!p.isIt ? 30 : 0); return { p, pts, score: p.aliveMs + (!p.isIt ? 1e9 : 0), stat: p.isIt ? 'turned — ' + sec(p.aliveMs) + 's' : 'SURVIVED ' + sec(p.aliveMs) + 's' }; });
       rows.sort((a, b) => b.score - a.score);
-    } else { // freeze
+    } else {
       rows = list.map(p => p.role === 'tagger'
-        ? { p, score: -1, stat: 'Tagger — ' + p.freezes + ' freezes' }
-        : { p, score: p.aliveMs + (!p.frozen ? 1e9 : 0), stat: (p.frozen ? 'frozen — ' : 'free! ') + (p.aliveMs / 1000).toFixed(0) + 's' });
+        ? { p, pts: p.freezes * 15, score: -1, stat: 'Tagger — ' + p.freezes + ' freezes' }
+        : { p, pts: sec(p.aliveMs) + (!p.frozen ? 20 : 0), score: p.aliveMs + (!p.frozen ? 1e9 : 0), stat: (p.frozen ? 'frozen — ' : 'free! ') + sec(p.aliveMs) + 's' });
       rows.sort((a, b) => b.score - a.score);
     }
 
     this.results = rows.map((r, i) => ({
       id: r.p.id, name: r.p.name, color: r.p.color, avatar: r.p.avatar,
-      rank: i + 1, stat: r.stat,
+      bot: r.p.bot, human: r.p.human, pts: r.pts, rank: i + 1, stat: r.stat,
     }));
     this.broadcast({ t: 'end', mode: this.mode, results: this.results });
+    this.recordScores();
   }
 
-  toLobby() {
-    this.stopLoop();
-    this.state = 'lobby';
-    this.results = null;
-    this.broadcastLobby();
+  recordScores() {
+    const entries = (this.results || []).filter(r => r.human).map(r => ({ name: r.name, score: r.pts, mode: this.mode, ts: Date.now() }));
+    if (!entries.length) return;
+    const stub = this.env.ROOM.get(this.env.ROOM.idFromName('__scores__'));
+    stub.fetch(new Request('https://do/__record__', { method: 'POST', body: JSON.stringify({ entries }) })).catch(() => {});
   }
+
+  toLobby() { this.stopLoop(); this.removeBots(); this.state = 'lobby'; this.results = null; this.broadcastLobby(); }
 
   // ---- messaging ----
-  sendTo(id, obj) {
-    const ws = this.sockets.get(id);
-    if (ws) { try { ws.send(JSON.stringify(obj)); } catch {} }
-  }
-  broadcast(obj) {
-    const s = JSON.stringify(obj);
-    for (const ws of this.sockets.values()) { try { ws.send(s); } catch {} }
-  }
+  sendTo(id, obj) { const ws = this.sockets.get(id); if (ws) { try { ws.send(JSON.stringify(obj)); } catch {} } }
+  broadcast(obj) { const s = JSON.stringify(obj); for (const ws of this.sockets.values()) { try { ws.send(s); } catch {} } }
   broadcastLobby() {
     this.broadcast({
-      t: 'lobby',
-      code: this.code,
-      state: this.state,
-      hostId: this.hostId,
-      max: MAX_PLAYERS,
-      players: [...this.players.values()].map(p => ({ id: p.id, name: p.name, color: p.color, avatar: p.avatar })),
+      t: 'lobby', code: this.code, state: this.state, hostId: this.hostId, max: MAX_PLAYERS, maxBots: MAX_BOTS,
+      players: [...this.players.values()].filter(p => p.human).map(p => ({ id: p.id, name: p.name, color: p.color, avatar: p.avatar })),
     });
   }
   broadcastState() {
     const now = Date.now();
     this.broadcast({
-      t: 's',
-      tl: Math.max(0, this.timeLeft),
-      mode: this.mode,
+      t: 's', tl: Math.max(0, this.timeLeft), mode: this.mode,
       pl: [...this.players.values()].map(p => ({
         id: p.id, n: p.name, c: p.color, a: p.avatar,
         x: Math.round(p.x), y: Math.round(p.y),
-        it: p.isIt ? 1 : 0, fr: p.frozen ? 1 : 0, rl: p.role === 'tagger' ? 1 : 0,
+        it: p.isIt ? 1 : 0, fr: p.frozen ? 1 : 0, rl: p.role === 'tagger' ? 1 : 0, bt: p.bot ? 1 : 0,
         b: p.fx.boost > now ? 1 : 0, g: p.fx.ghost > now ? 1 : 0, sh: p.fx.shield > now ? 1 : 0,
       })),
       pu: this.powerups.filter(p => p.active).map(p => ({ i: p.id, x: p.x, y: p.y, t: p.type })),
