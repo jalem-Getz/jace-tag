@@ -102,11 +102,49 @@
   .res canvas{ width:34px; height:34px; }
   .res .rank{ width:30px; font-size:20px; }
   .res .stat{ margin-left:auto; font-size:13px; color:#666; }
+
+  /* ---------- video / mic chat ---------- */
+  .vchk{ display:flex; align-items:center; gap:8px; justify-content:center; flex-wrap:wrap; font-weight:800; font-size:14px; color:var(--ink); cursor:pointer; margin:2px 0; }
+  .vchk input{ width:22px; height:22px; }
+  .vhint{ color:#999; font-weight:700; font-size:12px; }
+  #videoStrip{ position:fixed; z-index:20; display:flex; flex-direction:column; gap:6px; pointer-events:none; }
+  #videoStrip .vctrls{ display:flex; gap:6px; pointer-events:auto; }
+  .vbtn{ font-family:inherit; font-weight:800; font-size:12px; color:#fff; background:rgba(43,43,58,.85); border:3px solid var(--ink); border-radius:10px; padding:6px 9px; cursor:pointer; box-shadow:0 3px 0 rgba(0,0,0,.25); }
+  .vbtn.on{ background:var(--green); }
+  #videoStrip .vtiles{ display:flex; flex-wrap:wrap; gap:6px; pointer-events:auto; }
+  .vtile{ position:relative; width:92px; height:70px; border:3px solid #888; border-radius:10px; overflow:hidden; background:#1f1f2b; box-shadow:0 4px 0 rgba(0,0,0,.25); }
+  .vtile video{ width:100%; height:100%; object-fit:cover; display:block; background:#000; }
+  .vtile video.mirror{ transform:scaleX(-1); }
+  .vtile .vph{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; font-weight:900; font-size:28px; color:#fff; text-shadow:1px 1px 0 rgba(0,0,0,.4); }
+  .vtile .vname{ position:absolute; left:0; right:0; bottom:0; font-size:10px; font-weight:800; color:#fff; background:rgba(0,0,0,.5); padding:1px 5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .vtile .vicons{ position:absolute; top:2px; right:3px; font-size:12px; text-shadow:1px 1px 0 rgba(0,0,0,.5); }
+  @media (min-width:861px){
+    #videoStrip{ left:12px; top:64px; width:200px; }
+    #gameScreen.media-col #c{ position:absolute; left:216px; top:0; width:calc(100% - 216px); height:100%; }
+    #gameScreen.media-col #timer{ left:226px; }
+  }
+  @media (max-width:860px){
+    #videoStrip{ left:6px; right:6px; top:6px; }
+    .vtile{ width:74px; height:56px; }
+    body.media-on #timer{ top:104px; left:8px; font-size:22px; }
+    body.media-on #status{ top:104px; }
+    body.media-on #scoreList{ top:104px; }
+    body.media-on #soundBtn{ top:auto; bottom:14px; right:14px; left:auto; }
+  }
 </style>
 </head>
 <body>
 
 <button id="soundBtn" title="Sound on/off">🔊</button>
+
+<!-- floating video/mic tiles (overlays lobby + game when host enables video) -->
+<div id="videoStrip" class="hidden">
+  <div class="vctrls">
+    <button id="camBtn" class="vbtn">🎥 Cam</button>
+    <button id="micBtn" class="vbtn">🎙️ Mic</button>
+  </div>
+  <div class="vtiles" id="vtiles"></div>
+</div>
 
 <!-- ============ SETUP ============ -->
 <div class="screen" id="setupScreen">
@@ -158,8 +196,11 @@
       <div class="lab">Robot chaos</div>
       <input type="range" id="chaosSlider" min="0" max="100" value="50">
       <div class="chaosVal" id="chaosVal">Medium chaos</div>
+      <div class="lab">📹 Video &amp; mic chat</div>
+      <label class="vchk"><input type="checkbox" id="videoChk"> Let players use camera &amp; mic <span class="vhint">(caps room at 4)</span></label>
       <button class="btn" id="startBtn">START GAME</button>
     </div>
+    <div id="videoNote" class="modedesc hidden">📹 Video &amp; mic chat is ON — you'll get camera and mic buttons.</div>
     <div id="waitMsg" class="modedesc hidden" style="margin-top:14px">Waiting for the host to start…</div>
     <div class="row"><button class="btn grey" id="leaveBtn" style="font-size:14px;padding:8px 16px;margin-top:14px">Leave</button></div>
   </div>
@@ -257,6 +298,7 @@ function show(name){ for(const k in screens) screens[k].classList.toggle('hidden
   soundBtn.style.display = (name==='setup'||name==='game')?'block':'none';
   if(name==='setup') loadBoard();
   if(name==='game'){ resize(); placeStickHome(); }
+  updateMediaUI();
 }
 
 // ---------- rounded rect ----------
@@ -373,7 +415,7 @@ function connect(code){ roomCode=code; const proto=location.protocol==='https:'?
   ws=new WebSocket(proto+'://'+location.host+'/ws?room='+code);
   ws.onopen=()=>send({t:'join',name:profile.name,color:profile.color,avatar:profile.avatar});
   ws.onmessage=e=>{ let m; try{m=JSON.parse(e.data);}catch(_){return;} handle(m); };
-  ws.onclose=()=>showConnWarn('Disconnected');
+  ws.onclose=()=>{ teardownMedia(); showConnWarn('Disconnected'); };
   ws.onerror=()=>showConnWarn('Connection problem');
 }
 function send(o){ if(ws&&ws.readyState===1) ws.send(JSON.stringify(o)); }
@@ -381,15 +423,18 @@ function send(o){ if(ws&&ws.readyState===1) ws.send(JSON.stringify(o)); }
 const myFx={b:0,g:0,sh:0};
 function handle(m){
   switch(m.t){
-    case 'welcome': myId=m.id; OBSTACLES=m.obstacles; POWERDUR=m.dur; MAXBOTS=m.maxBots||8; break;
-    case 'full': alert('That game is full (8 players max).'); show('setup'); break;
+    case 'welcome': myId=m.id; OBSTACLES=m.obstacles; POWERDUR=m.dur; MAXBOTS=m.maxBots||8; MAXVIDEO=m.maxVideo||4; roomVideo=!!m.video; break;
+    case 'full': alert('That game is full ('+(m.max||8)+' players max).'); show('setup'); break;
     case 'inprogress': alert('That game already started. Wait for the next round!'); show('setup'); break;
     case 'needplayers': flash('Need at least 2 players (robots count)!'); break;
-    case 'lobby': lobby=m; isHost=(m.hostId===myId); MAXBOTS=m.maxBots||MAXBOTS; if(m.state==='lobby'){ renderLobby(); show('lobby'); } break;
-    case 'go': gameMode='playing'; latest=null; snaps.length=0; pred.set=false; myFx.b=myFx.g=myFx.sh=0; show('game'); Sound.startMusic(m.mode); break;
+    case 'lobby': lobby=m; isHost=(m.hostId===myId); MAXBOTS=m.maxBots||MAXBOTS; if(m.maxVideo)MAXVIDEO=m.maxVideo; roomVideo=!!m.video;
+      if(m.state==='lobby'){ renderLobby(); show('lobby'); } updateMediaUI(); mediaReconcile(m.players); break;
+    case 'go': gameMode='playing'; latest=null; snaps.length=0; pred.set=false; myFx.b=myFx.g=myFx.sh=0; roomVideo=!!m.video; show('game'); updateMediaUI(); Sound.startMusic(m.mode); break;
     case 's': onSnapshot(m); break;
     case 'tag': flash((m.who||'Someone')+(m.freeze?' got frozen!':m.zombie?' got infected!':' is now IT!')); Sound.tag(); break;
     case 'end': gameMode='ended'; Sound.stopMusic(); renderResults(m); show('result'); loadBoard(); break;
+    case 'rtc': mediaOnSignal(m.from, m.data); break;
+    case 'videotoomany': flashLobbyVideoErr(m.max||4); break;
   }
 }
 
@@ -415,6 +460,8 @@ function renderLobby(){
   $('chaosVal').textContent=chaosLabel(chosenChaos);
   updateStartBtn();
   $('modeDesc').textContent=MODE_DESC[chosenMode];
+  if($('videoChk')) $('videoChk').checked=roomVideo;
+  if($('videoNote')) $('videoNote').classList.toggle('hidden', !roomVideo || isHost);
 }
 function updateStartBtn(){ if(!isHost||!lobby)return; const total=lobby.players.length+chosenBots;
   const ready=lobby.players.length>=1 && total>=2; $('startBtn').disabled=!ready;
@@ -471,6 +518,7 @@ function onSnapshot(m){ snaps.push({rt:performance.now(),m}); if(snaps.length>5)
     if(me.b&&!myFx.b)Sound.pickup('boost'); if(me.sh&&!myFx.sh)Sound.pickup('shield'); if(me.g&&!myFx.g)Sound.pickup('ghost');
     myFx.b=me.b; myFx.g=me.g; myFx.sh=me.sh;
   }
+  if(roomVideo) mediaReconcile(m.pl.filter(p=>!p.bt).map(p=>({id:p.id,name:p.n,color:p.c})));
 }
 function myState(){ return latest? latest.pl.find(p=>p.id===myId) : null; }
 function resolveObstaclesClient(px,py){ for(const o of OBSTACLES){
@@ -606,6 +654,146 @@ function renderResults(m){ const mine=m.results.find(r=>r.id===myId);
     const stat=document.createElement('span'); stat.className='stat'; stat.textContent=r.stat;
     row.appendChild(rk); row.appendChild(cvs); row.appendChild(nm); row.appendChild(stat); list.appendChild(row); });
   $('resHost').classList.toggle('hidden',!isHost); $('resWait').classList.toggle('hidden',isHost); }
+
+// ============ VIDEO / MIC CHAT (WebRTC mesh, best-effort STUN) ============
+let roomVideo=false, MAXVIDEO=4;
+const RTC_CONFIG={ iceServers:[{ urls:['stun:stun.cloudflare.com:3478','stun:stun.l.google.com:19302'] }] };
+const peers=new Map();              // peerId -> { pc, polite, makingOffer, ignoreOffer, stream, pendingCands, info }
+const localOut=new MediaStream();   // local tracks we publish to everyone
+const localMedia={ camTrack:null, micTrack:null, camOn:false, micOn:false, busy:false };
+let mediaRosterSig='';
+
+function sig(to,data){ send({ t:'rtc', to, data }); }
+
+function createPeer(peerId,info){
+  const e={ pc:new RTCPeerConnection(RTC_CONFIG), polite:(myId<peerId), makingOffer:false, ignoreOffer:false,
+            stream:new MediaStream(), pendingCands:[], info:info||{} };
+  peers.set(peerId,e); const pc=e.pc;
+  pc.onnegotiationneeded=async()=>{ try{ e.makingOffer=true; await pc.setLocalDescription(); sig(peerId,{ description:pc.localDescription }); }
+    catch(_){ } finally{ e.makingOffer=false; } };
+  pc.onicecandidate=ev=>{ if(ev.candidate) sig(peerId,{ candidate:ev.candidate }); };
+  pc.ontrack=ev=>{ e.stream.addTrack(ev.track);
+    ev.track.onmute=ev.track.onunmute=ev.track.onended=()=>renderTiles(); renderTiles(); };
+  pc.onconnectionstatechange=()=>{ if(pc.connectionState==='failed'){ try{ pc.restartIce&&pc.restartIce(); }catch(_){ } } };
+  localOut.getTracks().forEach(tr=>{ try{ pc.addTrack(tr,localOut); }catch(_){ } });
+  return e;
+}
+function ensurePeer(id){ return peers.get(id) || (roomVideo?createPeer(id):null); }
+function closePeer(id){ const e=peers.get(id); if(!e)return;
+  try{ e.pc.ontrack=e.pc.onicecandidate=e.pc.onnegotiationneeded=e.pc.onconnectionstatechange=null; e.pc.close(); }catch(_){ }
+  peers.delete(id); renderTiles(); }
+function teardownAllPeers(){ [...peers.keys()].forEach(closePeer); mediaRosterSig=''; }
+
+async function mediaOnSignal(from,data){
+  if(!roomVideo) return;
+  const e=ensurePeer(from); if(!e) return; const pc=e.pc;
+  try{
+    if(data.description){
+      const collision=data.description.type==='offer' && (e.makingOffer || pc.signalingState!=='stable');
+      e.ignoreOffer=!e.polite && collision;
+      if(e.ignoreOffer) return;
+      await pc.setRemoteDescription(data.description);
+      for(const c of e.pendingCands.splice(0)){ try{ await pc.addIceCandidate(c); }catch(_){ } }
+      if(data.description.type==='offer'){ await pc.setLocalDescription(); sig(from,{ description:pc.localDescription }); }
+    } else if(data.candidate){
+      if(!pc.remoteDescription){ e.pendingCands.push(data.candidate); }
+      else { try{ await pc.addIceCandidate(data.candidate); }catch(_){ } }
+    }
+  }catch(_){ /* best-effort */ }
+}
+
+function mediaReconcile(humans){
+  if(!roomVideo){ if(peers.size) teardownAllPeers(); return; }
+  const others=(humans||[]).filter(p=>p&&p.id&&p.id!==myId);
+  others.forEach(p=>{ const e=peers.get(p.id); if(e) e.info=p; });
+  const s=others.map(p=>p.id).sort().join(','); if(s===mediaRosterSig) return; mediaRosterSig=s;
+  const want=new Set(others.map(p=>p.id));
+  others.forEach(p=>{ if(!peers.has(p.id)) createPeer(p.id,p); });
+  [...peers.keys()].forEach(id=>{ if(!want.has(id)) closePeer(id); });
+  renderTiles();
+}
+
+// ---- local cam / mic ----
+function publishTrack(track){ localOut.addTrack(track); peers.forEach(e=>{ try{ e.pc.addTrack(track,localOut); }catch(_){ } }); }
+function unpublishTrack(track){ try{ localOut.removeTrack(track); }catch(_){ }
+  peers.forEach(e=>{ const s=e.pc.getSenders().find(se=>se.track===track); if(s){ try{ e.pc.removeTrack(s); }catch(_){ } } }); }
+
+async function toggleCam(){
+  if(localMedia.busy) return;
+  if(localMedia.camOn){ if(localMedia.camTrack){ unpublishTrack(localMedia.camTrack); localMedia.camTrack.stop(); localMedia.camTrack=null; }
+    localMedia.camOn=false; updateMediaButtons(); renderTiles(); return; }
+  try{ localMedia.busy=true;
+    const s=await navigator.mediaDevices.getUserMedia({ video:{ width:{ideal:320}, height:{ideal:240}, frameRate:{ideal:20} }, audio:false });
+    localMedia.camTrack=s.getVideoTracks()[0]; localMedia.camOn=true; publishTrack(localMedia.camTrack);
+  }catch(_){ flash('Camera blocked — allow it in your browser'); }
+  finally{ localMedia.busy=false; updateMediaButtons(); renderTiles(); }
+}
+async function toggleMic(){
+  if(localMedia.busy) return;
+  if(localMedia.micOn){ if(localMedia.micTrack){ unpublishTrack(localMedia.micTrack); localMedia.micTrack.stop(); localMedia.micTrack=null; }
+    localMedia.micOn=false; updateMediaButtons(); renderTiles(); return; }
+  try{ localMedia.busy=true;
+    const s=await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true }, video:false });
+    localMedia.micTrack=s.getAudioTracks()[0]; localMedia.micOn=true; publishTrack(localMedia.micTrack);
+  }catch(_){ flash('Mic blocked — allow it in your browser'); }
+  finally{ localMedia.busy=false; updateMediaButtons(); renderTiles(); }
+}
+function stopLocalMedia(){
+  if(localMedia.camTrack){ unpublishTrack(localMedia.camTrack); localMedia.camTrack.stop(); localMedia.camTrack=null; }
+  if(localMedia.micTrack){ unpublishTrack(localMedia.micTrack); localMedia.micTrack.stop(); localMedia.micTrack=null; }
+  localMedia.camOn=localMedia.micOn=false; updateMediaButtons();
+}
+function teardownMedia(){ stopLocalMedia(); teardownAllPeers(); updateMediaUI(); }
+
+// ---- UI ----
+function updateMediaButtons(){ const c=$('camBtn'), m=$('micBtn'); if(!c||!m) return;
+  c.classList.toggle('on',localMedia.camOn); c.textContent=localMedia.camOn?'🎥 On':'🎥 Cam';
+  m.classList.toggle('on',localMedia.micOn); m.textContent=localMedia.micOn?'🎙️ On':'🎙️ Mic'; }
+
+function renderTiles(){
+  const wrap=$('vtiles'); if(!wrap) return;
+  const want=new Map();
+  want.set('__self__',{ id:'__self__', self:true, name:(profile.name||'You')+' (you)', color:profile.color });
+  peers.forEach((e,id)=>want.set(id,{ id, self:false, entry:e, name:(e.info&&e.info.name)||'Player', color:(e.info&&e.info.color)||'#888' }));
+  [...wrap.children].forEach(c=>{ if(!want.has(c.dataset.pid)) c.remove(); });
+  want.forEach((info,pid)=>{
+    let tile=[...wrap.children].find(c=>c.dataset.pid===pid);
+    if(!tile){ tile=document.createElement('div'); tile.className='vtile'; tile.dataset.pid=pid;
+      tile.innerHTML='<video autoplay playsinline></video><div class="vph"></div><div class="vname"></div><div class="vicons"></div>';
+      wrap.appendChild(tile); }
+    const v=tile.querySelector('video'), ph=tile.querySelector('.vph'), nm=tile.querySelector('.vname'), ic=tile.querySelector('.vicons');
+    tile.style.borderColor=info.color; nm.textContent=info.name;
+    let vidLive=false, micLive=false;
+    if(info.self){ v.muted=true; v.classList.add('mirror'); if(v.srcObject!==localOut) v.srcObject=localOut; vidLive=localMedia.camOn; micLive=localMedia.micOn; }
+    else { v.muted=false; const st=info.entry.stream; if(v.srcObject!==st) v.srcObject=st;
+      const vt=st.getVideoTracks()[0], at=st.getAudioTracks()[0];
+      vidLive=!!(vt&&vt.readyState==='live'&&!vt.muted); micLive=!!(at&&at.readyState==='live'&&!at.muted); }
+    v.style.display=vidLive?'block':'none';
+    ph.style.display=vidLive?'none':'flex'; ph.style.background=info.color;
+    ph.textContent=((info.name||'?').trim().charAt(0)||'?').toUpperCase();
+    ic.textContent=micLive?'🎙️':'🔇';
+    if(v.srcObject&&v.play) v.play().catch(()=>{});
+  });
+}
+
+function updateMediaUI(){
+  const strip=$('videoStrip'); if(!strip) return;
+  const onLobby=!screens.lobby.classList.contains('hidden');
+  const onGame=!screens.game.classList.contains('hidden');
+  const active=roomVideo&&(onLobby||onGame);
+  strip.classList.toggle('hidden',!active);
+  document.body.classList.toggle('media-on',active);
+  screens.game.classList.toggle('media-col',active&&onGame);
+  if(!roomVideo){ stopLocalMedia(); if(peers.size) teardownAllPeers(); }
+  updateMediaButtons(); renderTiles();
+  if(onGame){ resize(); placeStickHome&&placeStickHome(); }
+}
+function flashLobbyVideoErr(max){ const c=$('videoChk'); if(c) c.checked=false;
+  alert('Too many players for video chat (max '+max+'). Have some leave, or start without video.'); }
+
+if($('camBtn')) $('camBtn').onclick=()=>{ Sound.ensure(); toggleCam(); };
+if($('micBtn')) $('micBtn').onclick=()=>{ Sound.ensure(); toggleMic(); };
+if($('videoChk')) $('videoChk').onchange=e=>send({ t:'setvideo', on:e.target.checked });
 
 // ---------- conn warning ----------
 function showConnWarn(msg){ if($('connwarn'))return; const d=document.createElement('div'); d.className='connwarn'; d.id='connwarn';
