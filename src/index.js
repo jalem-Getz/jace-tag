@@ -17,6 +17,7 @@ const PICKUP_DIST = PLAYER_R + 18;
 const TAGBACK_MS = 1500;
 const MAX_PLAYERS = 8;              // humans
 const MAX_BOTS = 8;
+const MAX_PLAYERS_VIDEO = 4;        // when host enables video/mic chat, cap the room at 4
 
 const OBSTACLES = [
   { x: 360, y: 290, w: 170, h: 150 },
@@ -91,7 +92,10 @@ export class GameRoom {
     this.results = null;
     this.botCount = 0;
     this.chaos = 50;
+    this.videoEnabled = false;
   }
+
+  maxHumans() { return this.videoEnabled ? MAX_PLAYERS_VIDEO : MAX_PLAYERS; }
 
   async fetch(request) {
     const url = new URL(request.url);
@@ -128,7 +132,7 @@ export class GameRoom {
     server.addEventListener('close', bye);
     server.addEventListener('error', bye);
 
-    this.sendTo(id, { t: 'welcome', id, world: WORLD, obstacles: OBSTACLES, dur: POWERUP_DUR, maxBots: MAX_BOTS });
+    this.sendTo(id, { t: 'welcome', id, world: WORLD, obstacles: OBSTACLES, dur: POWERUP_DUR, maxBots: MAX_BOTS, maxVideo: MAX_PLAYERS_VIDEO, video: this.videoEnabled });
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -136,7 +140,7 @@ export class GameRoom {
     switch (msg.t) {
       case 'join': {
         if (this.state !== 'lobby') { this.sendTo(id, { t: 'inprogress' }); return; }
-        if (this.players.size >= MAX_PLAYERS && !this.players.has(id)) { this.sendTo(id, { t: 'full' }); return; }
+        if (this.players.size >= this.maxHumans() && !this.players.has(id)) { this.sendTo(id, { t: 'full', max: this.maxHumans() }); return; }
         const name = String(msg.name || 'Player').slice(0, 12) || 'Player';
         const color = /^#[0-9a-fA-F]{6}$/.test(msg.color || '') ? msg.color : '#e74c3c';
         const avatar = clamp(parseInt(msg.avatar, 10) || 0, 0, 4);
@@ -164,6 +168,25 @@ export class GameRoom {
         this.botCount = bots;
         this.chaos = clamp(parseInt(msg.chaos, 10) || 0, 0, 100);
         this.startGame();
+        break;
+      }
+      case 'setvideo': {
+        if (id !== this.hostId || this.state !== 'lobby') return;
+        const on = !!msg.on;
+        if (on) {
+          const humans = [...this.players.values()].filter(p => p.human).length;
+          if (humans > MAX_PLAYERS_VIDEO) { this.sendTo(id, { t: 'videotoomany', max: MAX_PLAYERS_VIDEO }); return; }
+        }
+        this.videoEnabled = on;
+        this.broadcastLobby();
+        break;
+      }
+      case 'rtc': {                                   // relay a WebRTC offer/answer/ICE candidate to one peer
+        if (!this.videoEnabled) return;
+        const to = msg.to;
+        if (typeof to === 'string' && this.sockets.has(to) && this.players.has(id)) {
+          this.sendTo(to, { t: 'rtc', from: id, data: msg.data });
+        }
         break;
       }
       case 'rematch': { if (id === this.hostId) this.toLobby(); break; }
@@ -240,7 +263,7 @@ export class GameRoom {
     this.state = 'playing';
     this.timeLeft = this.roundMs;
     this.results = null;
-    this.broadcast({ t: 'go', mode: this.mode });
+    this.broadcast({ t: 'go', mode: this.mode, video: this.videoEnabled });
     this.startLoop();
   }
 
@@ -415,7 +438,7 @@ export class GameRoom {
   broadcast(obj) { const s = JSON.stringify(obj); for (const ws of this.sockets.values()) { try { ws.send(s); } catch {} } }
   broadcastLobby() {
     this.broadcast({
-      t: 'lobby', code: this.code, state: this.state, hostId: this.hostId, max: MAX_PLAYERS, maxBots: MAX_BOTS,
+      t: 'lobby', code: this.code, state: this.state, hostId: this.hostId, max: MAX_PLAYERS, maxBots: MAX_BOTS, maxVideo: MAX_PLAYERS_VIDEO, video: this.videoEnabled,
       players: [...this.players.values()].filter(p => p.human).map(p => ({ id: p.id, name: p.name, color: p.color, avatar: p.avatar })),
     });
   }
