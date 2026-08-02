@@ -38,8 +38,8 @@
   .divider{ display:flex; align-items:center; gap:10px; color:#999; font-weight:800; font-size:12px; margin:16px 0 6px; }
   .divider::before,.divider::after{ content:""; flex:1; height:3px; background:#ddd9c9; border-radius:2px; }
   .row{ display:flex; gap:10px; justify-content:center; flex-wrap:wrap; }
-  .seg{ display:inline-flex; border:3px solid var(--ink); border-radius:12px; overflow:hidden; }
-  .seg button{ font-family:inherit; font-weight:800; font-size:13px; padding:9px 14px; border:0; cursor:pointer; background:var(--panel); color:var(--ink); }
+  .seg{ display:flex; flex-wrap:wrap; justify-content:center; gap:6px; }
+  .seg button{ font-family:inherit; font-weight:800; font-size:13px; padding:9px 14px; border:3px solid var(--ink); border-radius:10px; cursor:pointer; background:var(--panel); color:var(--ink); }
   .seg button.on{ background:var(--green); color:#fff; }
 
   /* stepper + slider (host chaos robots) */
@@ -184,6 +184,10 @@
         <button data-m="classic" class="on">Classic</button>
         <button data-m="freeze">Freeze</button>
         <button data-m="zombie">Zombie</button>
+        <button data-m="team">Team Tag</button>
+        <button data-m="hideseek">Hide &amp; Seek</button>
+        <button data-m="koth">King of Hill</button>
+        <button data-m="ctf">Capture Flag</button>
       </div></div>
       <div class="modedesc" id="modeDesc"></div>
       <div class="lab">Round length</div>
@@ -237,6 +241,7 @@
 // ---------- constants (mirror server) ----------
 const WORLD={w:1600,h:1000}, PLAYER_R=26, BASE_SPEED=270, IT_MULT=1.10;
 let OBSTACLES=[], POWERDUR={boost:3500,ghost:4500,shield:5000}, MAXBOTS=8;
+let KOTHZONE={x:800,y:500,r:150}, TEAM_BASES={red:{x:150,y:500},blue:{x:1450,y:500}};
 const PALETTE=['#e74c3c','#3498db','#f1c40f','#9b59b6','#2ecc71','#e67e22','#ff6b9d','#1abc9c'];
 const AVATAR_NAMES=['Blocky','Round','Spike','Tall','Bean'];
 const TAU=Math.PI*2;
@@ -268,7 +273,11 @@ const Sound=(function(){
   const PAT={
     classic:{ms:175,type:'square',vol:0.13,notes:[523,659,784,659,587,659,784,988]},
     zombie:{ms:360,type:'sawtooth',vol:0.10,notes:[131,0,156,139,0,117,165,0]},
-    freeze:{ms:240,type:'triangle',vol:0.11,notes:[1047,1319,0,988,1175,0,1047,784]}
+    freeze:{ms:240,type:'triangle',vol:0.11,notes:[1047,1319,0,988,1175,0,1047,784]},
+    team:{ms:200,type:'square',vol:0.12,notes:[392,392,523,392,440,440,587,440]},
+    hideseek:{ms:300,type:'sine',vol:0.11,notes:[294,0,349,0,392,0,330,0]},
+    koth:{ms:220,type:'sawtooth',vol:0.12,notes:[220,277,330,277,220,196,220,277]},
+    ctf:{ms:190,type:'triangle',vol:0.12,notes:[440,554,659,554,494,554,659,784]}
   };
   function startMusic(mode){ stopMusic(); ensure(); if(!ctx)return; step=0; const p=PAT[mode]||PAT.classic;
     musicTimer=setInterval(()=>{ if(!ctx)return; blip(p.notes[step%p.notes.length], p.ms/1000*1.7, p.type, p.vol);
@@ -375,6 +384,10 @@ function rings(g,x,y,r,opts){
   if(opts.shield){ g.lineWidth=4; g.strokeStyle='rgba(120,200,255,.95)'; g.fillStyle='rgba(120,200,255,.18)'; g.beginPath(); g.arc(0,0,r*1.55,0,TAU); g.fill(); g.stroke(); }
   if(opts.frozen){ g.fillStyle='rgba(150,210,255,.5)'; g.beginPath(); rr(g,-r*1.15,-r*1.15,r*2.3,r*2.3,r*0.3); g.fill();
     g.strokeStyle='#dff2ff'; g.lineWidth=3; g.stroke(); }
+  if(opts.team){ g.fillStyle=opts.team==='red'?'#e74c3c':'#3498db'; g.strokeStyle='#2b2b3a'; g.lineWidth=2;
+    g.beginPath(); g.arc(r*0.95,-r*0.95,r*0.34,0,TAU); g.fill(); g.stroke(); }
+  if(opts.carrying){ g.fillStyle=opts.carrying==='red'?'#e74c3c':'#3498db'; g.strokeStyle='#2b2b3a'; g.lineWidth=2;
+    g.beginPath(); g.moveTo(0,-r*1.55); g.lineTo(r*0.9,-r*1.32); g.lineTo(0,-r*1.09); g.closePath(); g.fill(); g.stroke(); }
   g.restore();
 }
 function nameTag(g,x,y,r,h,opts){ if(!opts.name)return; g.save(); g.translate(x,y-h*0.62-r*0.5);
@@ -405,7 +418,7 @@ $('joinBtn').onclick=()=>{ Sound.ensure(); const code=$('codeInput').value.trim(
 function loadBoard(){ fetch('/api/scores').then(r=>r.json()).then(renderBoard).catch(()=>{}); }
 function renderBoard(scores){ const el=$('boardList'); scores=Array.isArray(scores)?scores:[];
   if(!scores.length){ el.innerHTML='<div class="bempty">No scores yet — play a round!</div>'; return; }
-  el.innerHTML=''; scores.slice(0,10).forEach((s,i)=>{ const m={classic:'🏃',zombie:'🧟',freeze:'❄'}[s.mode]||'';
+  el.innerHTML=''; scores.slice(0,10).forEach((s,i)=>{ const m={classic:'🏃',zombie:'🧟',freeze:'❄',team:'🚩',hideseek:'🙈',koth:'⛰',ctf:'🏳'}[s.mode]||'';
     const row=document.createElement('div'); row.className='brow';
     row.innerHTML='<span class="bi">'+(i+1)+'</span><span class="bn">'+esc(s.name)+'</span><span class="bs">'+(s.score|0)+' '+m+'</span>';
     el.appendChild(row); }); }
@@ -426,7 +439,7 @@ function send(o){ if(ws&&ws.readyState===1) ws.send(JSON.stringify(o)); }
 const myFx={b:0,g:0,sh:0};
 function handle(m){
   switch(m.t){
-    case 'welcome': myId=m.id; OBSTACLES=m.obstacles; POWERDUR=m.dur; MAXBOTS=m.maxBots||8; MAXVIDEO=m.maxVideo||4; roomVideo=!!m.video; break;
+    case 'welcome': myId=m.id; OBSTACLES=m.obstacles; POWERDUR=m.dur; MAXBOTS=m.maxBots||8; MAXVIDEO=m.maxVideo||4; roomVideo=!!m.video; if(m.zone)KOTHZONE=m.zone; if(m.bases)TEAM_BASES=m.bases; break;
     case 'full': alert('That game is full ('+(m.max||8)+' players max).'); show('setup'); break;
     case 'inprogress': alert('That game already started. Wait for the next round!'); show('setup'); break;
     case 'needplayers': flash('Need at least 2 players (robots count)!'); break;
@@ -434,7 +447,9 @@ function handle(m){
       if(m.state==='lobby'){ renderLobby(); show('lobby'); } updateMediaUI(); mediaReconcile(m.players); break;
     case 'go': gameMode='playing'; latest=null; snaps.length=0; pred.set=false; myFx.b=myFx.g=myFx.sh=0; roomVideo=!!m.video; show('game'); updateMediaUI(); Sound.startMusic(m.mode); break;
     case 's': onSnapshot(m); break;
-    case 'tag': flash((m.who||'Someone')+(m.freeze?' got frozen!':m.zombie?' got infected!':' is now IT!')); Sound.tag(); break;
+    case 'tag': flash((m.who||'Someone')+(m.freeze?' got frozen!':m.zombie?' got infected!':m.found?' was found!':m.team?' got sent home!':' is now IT!')); Sound.tag(); break;
+    case 'seek': flash('GO SEEK! 👀'); Sound.tag(); break;
+    case 'capture': flash((m.who||'Someone')+' captured the flag! 🚩'); Sound.pickup('shield'); break;
     case 'end': gameMode='ended'; Sound.stopMusic(); renderResults(m); show('result'); loadBoard(); break;
     case 'rtc': mediaOnSignal(m.from, m.data); break;
     case 'videotoomany': flashLobbyVideoErr(m.max||4); break;
@@ -445,7 +460,11 @@ function handle(m){
 const MODE_DESC={
   classic:'One player is IT. Tag someone to pass it on. Win by spending the least time as IT.',
   freeze:'Taggers freeze runners on touch. A free runner can unfreeze a frozen friend. Survive the timer!',
-  zombie:'One zombie starts. Tagged players turn into zombies too. Be the last human standing!'
+  zombie:'One zombie starts. Tagged players turn into zombies too. Be the last human standing!',
+  team:'Red vs Blue. Tag an enemy to send them home and score a point. Most tags when time runs out wins.',
+  hideseek:'Hiders scatter while seekers count down frozen. Then seekers hunt — last one un-found wins!',
+  koth:'Stand alone in the glowing zone to rack up points. Whoever holds the hill longest wins.',
+  ctf:'Steal the enemy flag and bring it to your base to score. First team to 3 captures (or most when time runs out) wins.'
 };
 let chosenMode='classic', chosenLen=120000, chosenBots=0, chosenChaos=50;
 function chaosLabel(v){ return v<25?'Chill':v<50?'Mild chaos':v<75?'Medium chaos':v<90?'High chaos':'PURE MAYHEM'; }
@@ -535,7 +554,11 @@ function resolveObstaclesClient(px,py){ for(const o of OBSTACLES){
 const THEME={
   classic:{g0:'#69cf59',g1:'#3f9b3f', stripe:'rgba(255,255,255,.06)', border:'#2b2b3a', obs:'crate', vignette:'rgba(0,0,0,.28)'},
   zombie:{g0:'#46543e',g1:'#222b1b', stripe:'rgba(0,0,0,.10)', border:'#10160c', obs:'grave', vignette:'rgba(4,8,2,.55)', fog:true},
-  freeze:{g0:'#cdeeff',g1:'#7ec6ec', stripe:'rgba(255,255,255,.20)', border:'#4f87aa', obs:'ice', vignette:'rgba(120,180,220,.30)', frost:true}
+  freeze:{g0:'#cdeeff',g1:'#7ec6ec', stripe:'rgba(255,255,255,.20)', border:'#4f87aa', obs:'ice', vignette:'rgba(120,180,220,.30)', frost:true},
+  team:{g0:'#f2c14e',g1:'#c98a1c', stripe:'rgba(255,255,255,.08)', border:'#5a3d12', obs:'crate', vignette:'rgba(40,20,0,.25)'},
+  hideseek:{g0:'#6a5acd',g1:'#2e2560', stripe:'rgba(255,255,255,.08)', border:'#1a1533', obs:'crate', vignette:'rgba(10,5,25,.42)', fog:true},
+  koth:{g0:'#e0703f',g1:'#8a3a1d', stripe:'rgba(255,255,255,.08)', border:'#3a1a0a', obs:'crate', vignette:'rgba(30,10,0,.3)'},
+  ctf:{g0:'#4ea3d1',g1:'#1c5f8a', stripe:'rgba(255,255,255,.10)', border:'#0d3550', obs:'crate', vignette:'rgba(0,15,30,.3)'}
 };
 
 // ---------- render ----------
@@ -549,7 +572,8 @@ let lastFrame=performance.now();
 function frame(now){ const dt=Math.min(0.05,(now-lastFrame)/1000); lastFrame=now;
   if(gameMode==='playing'){ predictSelf(dt); draw(now); updateHUD(); } requestAnimationFrame(frame); }
 function predictSelf(dt){ const me=myState(); if(!me||!pred.set)return; if(me.fr)return;
-  const chaser = latest.mode==='freeze'? me.rl : me.it;
+  if(latest.mode==='hideseek' && latest.ph==='hiding' && me.ro==='seeker') return;
+  const chaser = me.it || me.ro==='tagger';
   const v=curInput(); const speed=BASE_SPEED*(me.b?1.65:1)*(chaser?IT_MULT:1);
   if(v.dx||v.dy){ const r=resolveObstaclesClient(pred.x+v.dx*speed*dt, pred.y+v.dy*speed*dt); pred.x=r.x; pred.y=r.y; } }
 
@@ -571,12 +595,16 @@ function draw(now){
   g.lineWidth=12; g.strokeStyle=th.border; g.strokeRect(6,6,WORLD.w-12,WORLD.h-12);
   if(th.fog) drawFog(now);
   drawObstacles(mode,now);
+  if(mode==='koth') drawKothZone(now);
+  if(mode==='ctf'){ drawBase(TEAM_BASES.red.x,TEAM_BASES.red.y,'red'); drawBase(TEAM_BASES.blue.x,TEAM_BASES.blue.y,'blue'); }
   if(latest) latest.pu.forEach(p=>drawPowerup(p.x,p.y,p.t,now));
+  if(mode==='ctf' && latest && latest.fl) latest.fl.forEach(f=>{ if(!f.c) drawFlag(f.x,f.y,f.tm); });
   if(latest){ const list=[...latest.pl].sort((p,q)=>(p.id===myId?1:0)-(q.id===myId?1:0));
     for(const p of list){ let pos = (p.id===myId&&pred.set)?{x:pred.x,y:pred.y}:(interpPos(p.id)||{x:p.x,y:p.y});
       const isMe=p.id===myId, zombie=(mode==='zombie'&&p.it&&!p.bt); let alpha=1; if(p.g)alpha=isMe?0.6:0.18;
+      const carried=(mode==='ctf' && latest.fl) ? latest.fl.find(f=>f.c===p.id) : null;
       if(p.b) drawTrail(pos,p);
-      drawAvatar(g,pos.x,pos.y,PLAYER_R,p.c,p.a,{ name:p.n, it:!!p.it, frozen:!!p.fr, shield:!!p.sh, zombie, bot:!!p.bt, alpha }); } }
+      drawAvatar(g,pos.x,pos.y,PLAYER_R,p.c,p.a,{ name:p.n, it:!!p.it, frozen:!!p.fr, shield:!!p.sh, zombie, bot:!!p.bt, alpha, team:p.tm||null, carrying:carried?carried.tm:null }); } }
   // vignette (screen space)
   g.setTransform(dpr,0,0,dpr,0,0);
   const vg=g.createRadialGradient(VW/2,VH/2,Math.min(VW,VH)*0.35,VW/2,VH/2,Math.max(VW,VH)*0.72);
@@ -588,6 +616,18 @@ function drawFog(now){ g.save(); for(let i=0;i<4;i++){ const x=((now/9000+i*0.27
     g.fillStyle=rg; g.beginPath(); g.arc(x,y,r,0,TAU); g.fill(); } g.restore(); }
 function drawFrost(now){ g.save(); g.globalAlpha=0.8; g.fillStyle='#fff';
   for(let i=0;i<26;i++){ const x=(i*97+(now/60)%97)%VW, y=(i*53)%VH; g.fillRect(x,y,2,2); } g.restore(); }
+function drawKothZone(now){ g.save(); const pulse=1+Math.sin(now/400)*0.03;
+  g.fillStyle='rgba(255,215,0,.14)'; g.beginPath(); g.arc(KOTHZONE.x,KOTHZONE.y,KOTHZONE.r*pulse,0,TAU); g.fill();
+  g.setLineDash([16,10]); g.lineWidth=6; g.strokeStyle='rgba(255,255,255,.55)'; g.stroke(); g.setLineDash([]); g.restore(); }
+function drawBase(x,y,team){ const col=team==='red'?'#e74c3c':'#3498db'; g.save(); g.translate(x,y);
+  g.fillStyle='rgba(0,0,0,.18)'; g.beginPath(); g.ellipse(0,34,46,14,0,0,TAU); g.fill();
+  g.globalAlpha=0.22; g.fillStyle=col; g.beginPath(); g.arc(0,0,60,0,TAU); g.fill(); g.globalAlpha=1;
+  g.strokeStyle=col; g.lineWidth=5; g.setLineDash([10,8]); g.beginPath(); g.arc(0,0,60,0,TAU); g.stroke(); g.setLineDash([]);
+  g.restore(); }
+function drawFlag(x,y,team){ const col=team==='red'?'#e74c3c':'#3498db'; g.save(); g.translate(x,y);
+  g.fillStyle='rgba(0,0,0,.2)'; g.beginPath(); g.ellipse(0,20,14,5,0,0,TAU); g.fill();
+  g.strokeStyle='#2b2b3a'; g.lineWidth=4; g.beginPath(); g.moveTo(0,20); g.lineTo(0,-26); g.stroke();
+  g.fillStyle=col; g.beginPath(); g.moveTo(0,-26); g.lineTo(22,-18); g.lineTo(0,-10); g.closePath(); g.fill(); g.restore(); }
 
 function drawObstacles(mode,now){
   OBSTACLES.forEach(o=>{
@@ -632,7 +672,14 @@ function updateHUD(){ if(!latest)return; const sec=Math.ceil(latest.tl/1000);
   if(me){ const st=$('status'); let txt='',col='#fff';
     if(latest.mode==='classic'){ txt=me.it?"YOU'RE IT!":'RUN!'; col=me.it?'#e74c3c':'#27ae60'; }
     else if(latest.mode==='zombie'){ txt=me.it?'ZOMBIE — INFECT!':'SURVIVE!'; col=me.it?'#2ecc71':'#f1c40f'; }
-    else { txt=me.rl?'TAGGER — FREEZE!':me.fr?'FROZEN!':'STAY FREE!'; col=me.rl?'#e74c3c':me.fr?'#3498db':'#27ae60'; }
+    else if(latest.mode==='freeze'){ txt=me.ro==='tagger'?'TAGGER — FREEZE!':me.fr?'FROZEN!':'STAY FREE!'; col=me.ro==='tagger'?'#e74c3c':me.fr?'#3498db':'#27ae60'; }
+    else if(latest.mode==='hideseek'){
+      if(latest.ph==='hiding'){ const s=Math.ceil((latest.hl||0)/1000); txt=(me.ro==='seeker'?'EYES CLOSED… ':'HIDE! ')+s+'s'; col='#f1c40f'; }
+      else { txt = me.ro==='seeker'?'SEEK!':(me.fd?'FOUND!':'STAY HIDDEN!'); col = me.ro==='seeker'?'#e74c3c':(me.fd?'#888':'#27ae60'); } }
+    else if(latest.mode==='team'){ const sc=latest.ts?(' '+(latest.ts.red||0)+'-'+(latest.ts.blue||0)):''; txt=(me.tm==='red'?'🔴 RED TEAM':'🔵 BLUE TEAM')+sc; col=me.tm==='red'?'#e74c3c':'#3498db'; }
+    else if(latest.mode==='koth'){ const inZone=Math.hypot(me.x-KOTHZONE.x,me.y-KOTHZONE.y)<KOTHZONE.r; txt=inZone?'HOLDING THE HILL!':'GET TO THE HILL!'; col=inZone?'#f1c40f':'#888'; }
+    else if(latest.mode==='ctf'){ const carrying=latest.fl&&latest.fl.some(f=>f.c===myId); const sc=latest.ts?(' '+(latest.ts.red||0)+'-'+(latest.ts.blue||0)):'';
+      txt=carrying?'CARRYING FLAG!':((me.tm==='red'?'🔴 RED TEAM':'🔵 BLUE TEAM')+sc); col=carrying?'#f1c40f':(me.tm==='red'?'#e74c3c':'#3498db'); }
     st.textContent=txt; st.style.background=col;
     let pw=[]; if(me.b)pw.push('» Boost'); if(me.g)pw.push('◎ Ghost'); if(me.sh)pw.push('✦ Shield');
     $('power').textContent=pw.length?pw.join('   '):'Grab a power-up!'; $('power').style.opacity=pw.length?1:.6; }
@@ -640,15 +687,27 @@ function updateHUD(){ if(!latest)return; const sec=Math.ceil(latest.tl/1000);
   latest.pl.forEach(p=>{ const d=document.createElement('div'); d.className='s';
     const dot=document.createElement('span'); dot.className='dot'; dot.style.background=p.c;
     const tag=document.createElement('span'); let label=(p.bt?'🤖 ':'')+p.n;
-    if(latest.mode==='freeze') label+= p.rl?' 🚫':p.fr?' ❄':''; else label+= p.it?(latest.mode==='zombie'?' 🧟':' ⭐IT'):'';
+    if(latest.mode==='freeze') label+= p.ro==='tagger'?' 🚫':p.fr?' ❄':'';
+    else if(latest.mode==='hideseek') label+= p.ro==='seeker'?' 👀':p.fd?' 😴':'';
+    else if(latest.mode==='team') label+= p.tm==='red'?' 🔴':' 🔵';
+    else if(latest.mode==='ctf') label+= (latest.fl&&latest.fl.some(f=>f.c===p.id))?' 🚩':(p.tm==='red'?' 🔴':' 🔵');
+    else if(latest.mode==='koth') label+= Math.hypot(p.x-KOTHZONE.x,p.y-KOTHZONE.y)<KOTHZONE.r?' ⛰':'';
+    else label += p.it?(latest.mode==='zombie'?' 🧟':' ⭐IT'):'';
     tag.textContent=label; d.appendChild(dot); d.appendChild(tag); sl.appendChild(d); }); }
 let flashTimer=null;
 function flash(text){ const f=$('flash'); f.textContent=text; f.style.opacity=1; clearTimeout(flashTimer); flashTimer=setTimeout(()=>f.style.opacity=0,1400); }
 
 // ---------- results ----------
 function renderResults(m){ const mine=m.results.find(r=>r.id===myId);
-  $('resTitle').textContent=(mine&&mine.rank===1)?'YOU WIN! 🏆':'RESULTS';
-  $('resSub').textContent=m.results[0]?(m.results[0].name+' wins!'):'';
+  let iWin=(mine&&mine.rank===1);
+  if((m.mode==='team'||m.mode==='ctf') && m.teamScore && mine && mine.team){
+    const other=mine.team==='red'?'blue':'red';
+    iWin=(m.teamScore[mine.team]||0) > (m.teamScore[other]||0);
+  }
+  $('resTitle').textContent=iWin?'YOU WIN! 🏆':'RESULTS';
+  $('resSub').textContent=(m.mode==='team'||m.mode==='ctf')&&m.teamScore
+    ? ('🔴 '+(m.teamScore.red||0)+'  —  '+(m.teamScore.blue||0)+' 🔵')
+    : (m.results[0]?(m.results[0].name+' wins!'):'');
   const list=$('resList'); list.innerHTML='';
   m.results.forEach(r=>{ const row=document.createElement('div'); row.className='res'+(r.id===myId?' win':'');
     const rk=document.createElement('span'); rk.className='rank'; rk.textContent=['🥇','🥈','🥉'][r.rank-1]||r.rank;

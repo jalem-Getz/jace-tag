@@ -37,6 +37,14 @@ const SPAWN_POINTS = [
   { x: 800, y: 500 },
 ];
 
+const MODES = ['classic', 'freeze', 'zombie', 'team', 'hideseek', 'koth', 'ctf'];
+const KOTH_ZONE = { x: 800, y: 500, r: 150 };
+const HIDE_MS = 8000;                // seekers frozen this long while hiders scatter
+const TEAM_BASES = { red: { x: 150, y: 500 }, blue: { x: 1450, y: 500 } };
+const RESPAWN_SHIELD_MS = 1500;      // brief invulnerability after being sent home
+const FLAG_DIST = PLAYER_R + 18;
+const CTF_CAP_LIMIT = 3;             // captures needed to end the round early
+
 const BOT_NAMES = ['BOLT', 'ZAP', 'RUST', 'GIZMO', 'COG', 'BYTE', 'PIXEL', 'NUT'];
 const BOT_COLORS = ['#00e5ff', '#ff5252', '#ffeb3b', '#69f0ae', '#e040fb', '#ff9100', '#40c4ff', '#b2ff59'];
 
@@ -93,6 +101,11 @@ export class GameRoom {
     this.botCount = 0;
     this.chaos = 50;
     this.videoEnabled = false;
+    this.phase = null;              // 'hiding' | 'seeking' (hideseek only)
+    this.hideLeft = 0;
+    this.teamScore = { red: 0, blue: 0 };   // team mode: tags
+    this.captures = { red: 0, blue: 0 };    // ctf mode: flag captures
+    this.flags = [];
   }
 
   maxHumans() { return this.videoEnabled ? MAX_PLAYERS_VIDEO : MAX_PLAYERS; }
@@ -132,7 +145,7 @@ export class GameRoom {
     server.addEventListener('close', bye);
     server.addEventListener('error', bye);
 
-    this.sendTo(id, { t: 'welcome', id, world: WORLD, obstacles: OBSTACLES, dur: POWERUP_DUR, maxBots: MAX_BOTS, maxVideo: MAX_PLAYERS_VIDEO, video: this.videoEnabled });
+    this.sendTo(id, { t: 'welcome', id, world: WORLD, obstacles: OBSTACLES, dur: POWERUP_DUR, maxBots: MAX_BOTS, maxVideo: MAX_PLAYERS_VIDEO, video: this.videoEnabled, zone: KOTH_ZONE, bases: TEAM_BASES });
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -163,7 +176,7 @@ export class GameRoom {
         const humans = [...this.players.values()].filter(p => p.human).length;
         const bots = clamp(parseInt(msg.bots, 10) || 0, 0, MAX_BOTS);
         if (humans < 1 || humans + bots < 2) { this.sendTo(id, { t: 'needplayers' }); return; }
-        this.mode = ['classic', 'freeze', 'zombie'].includes(msg.mode) ? msg.mode : 'classic';
+        this.mode = MODES.includes(msg.mode) ? msg.mode : 'classic';
         this.roundMs = clamp(parseInt(msg.roundMs, 10) || 120000, 30000, 300000);
         this.botCount = bots;
         this.chaos = clamp(parseInt(msg.chaos, 10) || 0, 0, 100);
@@ -213,6 +226,7 @@ export class GameRoom {
       fx: { boost: 0, ghost: 0, shield: 0 },
       lockWith: null, lockUntil: 0,
       itMs: 0, aliveMs: 0, freezes: 0,
+      team: null, found: false, captures: 0, kothMs: 0,
       botHeading: Math.random() * Math.PI * 2, botTimer: 0,
     };
   }
@@ -240,13 +254,16 @@ export class GameRoom {
       p.fx = { boost: 0, ghost: 0, shield: 0 };
       p.lockWith = null; p.lockUntil = 0;
       p.itMs = 0; p.aliveMs = 0; p.freezes = 0;
+      p.team = null; p.found = false; p.captures = 0; p.kothMs = 0;
       p.botHeading = Math.random() * Math.PI * 2; p.botTimer = 0;
     });
 
     const humans = list.filter(p => p.human);
     const bots = list.filter(p => p.bot);
     const rand = (arr) => arr[Math.floor(Math.random() * arr.length)];
+    const teamSpawn = (p) => { const b = TEAM_BASES[p.team]; p.x = b.x + (Math.random() - 0.5) * 140; p.y = b.y + (Math.random() - 0.5) * 220; };
 
+    this.phase = null; this.hideLeft = 0;
     if (this.mode === 'classic') {
       rand(humans).isIt = true;                       // a human starts as IT
     } else if (this.mode === 'zombie') {
@@ -257,6 +274,20 @@ export class GameRoom {
       const chosen = new Set();
       while (chosen.size < Math.min(taggerN, pool.length)) chosen.add(rand(pool).id);
       list.forEach(p => { if (chosen.has(p.id)) { p.role = 'tagger'; p.isIt = true; } });
+    } else if (this.mode === 'hideseek') {
+      const seekerN = Math.max(1, Math.floor(list.length / 4));
+      const pool = humans.length ? humans : list;
+      const chosen = new Set();
+      while (chosen.size < Math.min(seekerN, pool.length)) chosen.add(rand(pool).id);
+      list.forEach(p => { if (chosen.has(p.id)) { p.role = 'seeker'; p.isIt = true; p.x = WORLD.w / 2; p.y = WORLD.h / 2; } else { p.role = 'hider'; } });
+      this.phase = 'hiding'; this.hideLeft = HIDE_MS;
+    } else if (this.mode === 'team') {
+      this.teamScore = { red: 0, blue: 0 };
+      [...list].sort(() => Math.random() - 0.5).forEach((p, i) => { p.team = i % 2 === 0 ? 'red' : 'blue'; teamSpawn(p); });
+    } else if (this.mode === 'ctf') {
+      this.captures = { red: 0, blue: 0 };
+      [...list].sort(() => Math.random() - 0.5).forEach((p, i) => { p.team = i % 2 === 0 ? 'red' : 'blue'; teamSpawn(p); });
+      this.flags = ['red', 'blue'].map(team => ({ team, x: TEAM_BASES[team].x, y: TEAM_BASES[team].y, carrier: null }));
     }
 
     this.powerups = SPAWN_POINTS.map((s, i) => ({ id: i, x: s.x, y: s.y, type: pickType(), active: true, respawnAt: 0 }));
@@ -276,14 +307,20 @@ export class GameRoom {
     this.timeLeft -= TICK_MS;
     const list = [...this.players.values()];
 
+    if (this.mode === 'hideseek' && this.phase === 'hiding') {
+      this.hideLeft -= TICK_MS;
+      if (this.hideLeft <= 0) { this.hideLeft = 0; this.phase = 'seeking'; this.broadcast({ t: 'seek' }); }
+    }
+
     // bot brains
     for (const p of list) if (p.bot && !p.frozen) this.botThink(p, list, now);
 
-    // move + collide ("it"/taggers are 10% faster)
+    // move + collide ("it"/taggers/seekers are 10% faster; frozen hiding-phase seekers can't move)
     for (const p of list) {
       const chaser = p.isIt || p.role === 'tagger';
       const speed = BASE_SPEED * (p.fx.boost > now ? 1.65 : 1) * (chaser ? IT_SPEED_MULT : 1);
-      if (!p.frozen) { p.x += p.in.dx * speed * DT; p.y += p.in.dy * speed * DT; }
+      const canMove = !p.frozen && !(this.mode === 'hideseek' && this.phase === 'hiding' && p.role === 'seeker');
+      if (canMove) { p.x += p.in.dx * speed * DT; p.y += p.in.dy * speed * DT; }
       p.x = clamp(p.x, PLAYER_R, WORLD.w - PLAYER_R);
       p.y = clamp(p.y, PLAYER_R, WORLD.h - PLAYER_R);
       this.resolveObstacles(p);
@@ -339,13 +376,87 @@ export class GameRoom {
           if (Math.hypot(r.x - f.x, r.y - f.y) < UNFREEZE_DIST) { f.frozen = false; break; }
         }
       }
+    } else if (this.mode === 'hideseek') {
+      if (this.phase === 'seeking') {
+        for (const s of list.filter(p => p.role === 'seeker')) {
+          for (const h of list) {
+            if (h.role !== 'hider' || h.found || immune(h)) continue;
+            if (Math.hypot(s.x - h.x, s.y - h.y) < TAG_DIST) { h.found = true; h.frozen = true; this.broadcast({ t: 'tag', who: h.name, found: true }); }
+          }
+        }
+      }
+    } else if (this.mode === 'team') {
+      for (const p of list) {
+        if (immune(p)) continue;
+        for (const o of list) {
+          if (o === p || o.team === p.team || immune(o)) continue;
+          if (Math.hypot(p.x - o.x, p.y - o.y) < TAG_DIST) {
+            this.teamScore[p.team] = (this.teamScore[p.team] || 0) + 1;
+            p.captures++;
+            const b = TEAM_BASES[o.team]; o.x = b.x + (Math.random() - 0.5) * 140; o.y = b.y + (Math.random() - 0.5) * 220;
+            o.fx.shield = now + RESPAWN_SHIELD_MS;
+            this.broadcast({ t: 'tag', who: o.name, team: true });
+            break;
+          }
+        }
+      }
+    } else if (this.mode === 'ctf') {
+      for (const p of list) {
+        if (immune(p)) continue;
+        for (const o of list) {
+          if (o === p || o.team === p.team || immune(o)) continue;
+          if (Math.hypot(p.x - o.x, p.y - o.y) < TAG_DIST) {
+            for (const fl of this.flags) if (fl.carrier === o.id) fl.carrier = null;
+            const b = TEAM_BASES[o.team]; o.x = b.x + (Math.random() - 0.5) * 140; o.y = b.y + (Math.random() - 0.5) * 220;
+            o.fx.shield = now + RESPAWN_SHIELD_MS;
+            this.broadcast({ t: 'tag', who: o.name, team: true });
+            break;
+          }
+        }
+      }
+    }
+
+    // capture-the-flag: carry / return / score
+    if (this.mode === 'ctf') {
+      for (const fl of this.flags) {
+        if (fl.carrier) {
+          const c = this.players.get(fl.carrier);
+          if (c) { fl.x = c.x; fl.y = c.y; } else fl.carrier = null;
+        } else {
+          for (const p of list) {
+            if (Math.hypot(p.x - fl.x, p.y - fl.y) < FLAG_DIST) {
+              if (p.team === fl.team) { fl.x = TEAM_BASES[fl.team].x; fl.y = TEAM_BASES[fl.team].y; }
+              else { fl.carrier = p.id; }
+              break;
+            }
+          }
+        }
+      }
+      for (const fl of this.flags) {
+        if (!fl.carrier) continue;
+        const c = this.players.get(fl.carrier); if (!c) continue;
+        const base = TEAM_BASES[c.team];
+        if (Math.hypot(c.x - base.x, c.y - base.y) < FLAG_DIST + 20) {
+          this.captures[c.team] = (this.captures[c.team] || 0) + 1;
+          c.captures++;
+          fl.carrier = null; fl.x = TEAM_BASES[fl.team].x; fl.y = TEAM_BASES[fl.team].y;
+          this.broadcast({ t: 'capture', who: c.name, team: c.team });
+        }
+      }
     }
 
     // scoring
+    let kothSolo = null;
+    if (this.mode === 'koth') {
+      const inZone = list.filter(p => Math.hypot(p.x - KOTH_ZONE.x, p.y - KOTH_ZONE.y) < KOTH_ZONE.r);
+      if (inZone.length === 1) kothSolo = inZone[0];
+    }
     for (const p of list) {
       if (this.mode === 'classic') { if (p.isIt) p.itMs += TICK_MS; }
       else if (this.mode === 'zombie') { if (!p.isIt) p.aliveMs += TICK_MS; }
       else if (this.mode === 'freeze') { if (p.role === 'runner' && !p.frozen) p.aliveMs += TICK_MS; }
+      else if (this.mode === 'hideseek') { if (p.role === 'hider' && !p.found) p.aliveMs += TICK_MS; }
+      else if (this.mode === 'koth') { if (p === kothSolo) p.kothMs += TICK_MS; }
     }
 
     // win conditions (human-centric so bots just add chaos)
@@ -353,6 +464,11 @@ export class GameRoom {
     const humanRunners = list.filter(p => p.human && (this.mode !== 'freeze' || p.role === 'runner'));
     if (this.mode === 'zombie' && humanRunners.length && humanRunners.every(p => p.isIt)) over = true;
     if (this.mode === 'freeze' && humanRunners.length && humanRunners.every(p => p.frozen)) over = true;
+    if (this.mode === 'hideseek' && this.phase === 'seeking') {
+      const humanHiders = list.filter(p => p.human && p.role === 'hider');
+      if (humanHiders.length && humanHiders.every(p => p.found)) over = true;
+    }
+    if (this.mode === 'ctf' && (this.captures.red >= CTF_CAP_LIMIT || this.captures.blue >= CTF_CAP_LIMIT)) over = true;
     if (over) { this.endGame(); return; }
 
     this.broadcastState();
@@ -361,15 +477,20 @@ export class GameRoom {
   botThink(b, list, now) {
     const c = this.chaos / 100;
     b.botTimer -= DT;
-    const chaser = b.isIt || b.role === 'tagger';
+    const teamModes = this.mode === 'team' || this.mode === 'ctf';
+    const seeking = b.isIt || b.role === 'tagger' || teamModes;
     if (b.botTimer <= 0) {
       b.botTimer = (1.3 - c * 1.05) * (0.5 + Math.random());
-      if (chaser) {
+      if (this.mode === 'koth') {
+        const d = Math.hypot(KOTH_ZONE.x - b.x, KOTH_ZONE.y - b.y);
+        b.botHeading = d > 30 ? Math.atan2(KOTH_ZONE.y - b.y, KOTH_ZONE.x - b.x) : Math.random() * Math.PI * 2;
+      } else if (seeking) {
         let tgt = null, best = 1e9;
         for (const o of list) {
           if (o === b) continue;
-          if (b.role === 'tagger') { if (o.role === 'tagger' || o.frozen) continue; }
-          else if (o.isIt) continue;
+          if (teamModes) { if (o.team === b.team) continue; }
+          else if (b.role === 'tagger') { if (o.role === 'tagger' || o.frozen) continue; }
+          else if (o.isIt || o.frozen) continue;
           const d = Math.hypot(o.x - b.x, o.y - b.y);
           if (d < best) { best = d; tgt = o; }
         }
@@ -409,18 +530,36 @@ export class GameRoom {
     } else if (this.mode === 'zombie') {
       rows = list.map(p => { const pts = sec(p.aliveMs) + (!p.isIt ? 30 : 0); return { p, pts, score: p.aliveMs + (!p.isIt ? 1e9 : 0), stat: p.isIt ? 'turned — ' + sec(p.aliveMs) + 's' : 'SURVIVED ' + sec(p.aliveMs) + 's' }; });
       rows.sort((a, b) => b.score - a.score);
-    } else {
+    } else if (this.mode === 'freeze') {
       rows = list.map(p => p.role === 'tagger'
         ? { p, pts: p.freezes * 15, score: -1, stat: 'Tagger — ' + p.freezes + ' freezes' }
         : { p, pts: sec(p.aliveMs) + (!p.frozen ? 20 : 0), score: p.aliveMs + (!p.frozen ? 1e9 : 0), stat: (p.frozen ? 'frozen — ' : 'free! ') + sec(p.aliveMs) + 's' });
+      rows.sort((a, b) => b.score - a.score);
+    } else if (this.mode === 'hideseek') {
+      const foundCount = list.filter(p => p.found).length;
+      rows = list.map(p => p.role === 'seeker'
+        ? { p, pts: foundCount * 15, score: -1, stat: 'Seeker — found ' + foundCount }
+        : { p, pts: sec(p.aliveMs) + (!p.found ? 30 : 0), score: p.aliveMs + (!p.found ? 1e9 : 0), stat: p.found ? 'found — ' + sec(p.aliveMs) + 's' : 'HID the whole time!' });
+      rows.sort((a, b) => b.score - a.score);
+    } else if (this.mode === 'team') {
+      rows = list.map(p => ({ p, pts: p.captures * 10, score: (this.teamScore[p.team] || 0) * 1000 + p.captures, stat: (p.team === 'red' ? '🔴 Red' : '🔵 Blue') + ' — ' + p.captures + ' tags' }));
+      rows.sort((a, b) => b.score - a.score);
+    } else if (this.mode === 'koth') {
+      rows = list.map(p => ({ p, pts: sec(p.kothMs), score: p.kothMs, stat: 'Held the hill ' + sec(p.kothMs) + 's' }));
+      rows.sort((a, b) => b.score - a.score);
+    } else if (this.mode === 'ctf') {
+      rows = list.map(p => ({ p, pts: p.captures * 20, score: (this.captures[p.team] || 0) * 1000 + p.captures, stat: (p.team === 'red' ? '🔴 Red' : '🔵 Blue') + ' — ' + p.captures + ' captures' }));
       rows.sort((a, b) => b.score - a.score);
     }
 
     this.results = rows.map((r, i) => ({
       id: r.p.id, name: r.p.name, color: r.p.color, avatar: r.p.avatar,
-      bot: r.p.bot, human: r.p.human, pts: r.pts, rank: i + 1, stat: r.stat,
+      bot: r.p.bot, human: r.p.human, pts: r.pts, rank: i + 1, stat: r.stat, team: r.p.team || null,
     }));
-    this.broadcast({ t: 'end', mode: this.mode, results: this.results });
+    this.broadcast({
+      t: 'end', mode: this.mode, results: this.results,
+      teamScore: this.mode === 'team' ? this.teamScore : (this.mode === 'ctf' ? this.captures : undefined),
+    });
     this.recordScores();
   }
 
@@ -445,14 +584,17 @@ export class GameRoom {
   broadcastState() {
     const now = Date.now();
     this.broadcast({
-      t: 's', tl: Math.max(0, this.timeLeft), mode: this.mode,
+      t: 's', tl: Math.max(0, this.timeLeft), mode: this.mode, ph: this.phase, hl: Math.max(0, this.hideLeft),
+      ts: (this.mode === 'team') ? this.teamScore : (this.mode === 'ctf' ? this.captures : undefined),
       pl: [...this.players.values()].map(p => ({
         id: p.id, n: p.name, c: p.color, a: p.avatar,
         x: Math.round(p.x), y: Math.round(p.y),
-        it: p.isIt ? 1 : 0, fr: p.frozen ? 1 : 0, rl: p.role === 'tagger' ? 1 : 0, bt: p.bot ? 1 : 0,
+        it: p.isIt ? 1 : 0, fr: p.frozen ? 1 : 0, ro: p.role, bt: p.bot ? 1 : 0,
+        tm: p.team || null, fd: p.found ? 1 : 0,
         b: p.fx.boost > now ? 1 : 0, g: p.fx.ghost > now ? 1 : 0, sh: p.fx.shield > now ? 1 : 0,
       })),
       pu: this.powerups.filter(p => p.active).map(p => ({ i: p.id, x: p.x, y: p.y, t: p.type })),
+      fl: this.mode === 'ctf' ? this.flags.map(f => ({ tm: f.team, x: Math.round(f.x), y: Math.round(f.y), c: f.carrier || null })) : undefined,
     });
   }
 }
