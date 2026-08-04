@@ -321,39 +321,53 @@ function drawAvatar(g,x,y,r,color,shape,opts){
   opts=opts||{};
   if(opts.bot){ drawBot(g,x,y,r,color,opts); return; }
   const zombie=!!opts.zombie;
+  const w=r*1.5,h=r*1.7;
   g.save(); g.translate(x,y); if(opts.alpha!=null) g.globalAlpha=opts.alpha;
   g.fillStyle='rgba(0,0,0,.20)'; g.beginPath(); g.ellipse(0,r*0.98,r*0.82,r*0.32,0,0,TAU); g.fill();
 
-  if(zombie){ // zombie arms reaching forward
-    g.strokeStyle=shade(color,-0.45); g.lineWidth=r*0.34; g.lineCap='round';
-    g.beginPath(); g.moveTo(0,-r*0.1); g.lineTo(r*1.25,-r*0.3); g.moveTo(0,r*0.15); g.lineTo(r*1.25,r*0.05); g.stroke();
+  if(opts.videoEl){
+    drawVideoFace(g,r,opts.videoEl,opts.mirror);
+  } else {
+    if(zombie){ // zombie arms reaching forward
+      g.strokeStyle=shade(color,-0.45); g.lineWidth=r*0.34; g.lineCap='round';
+      g.beginPath(); g.moveTo(0,-r*0.1); g.lineTo(r*1.25,-r*0.3); g.moveTo(0,r*0.15); g.lineTo(r*1.25,r*0.05); g.stroke();
+    }
+    const body = zombie ? rgb(mix(color,'#62803a',0.55)) : color;
+    const top  = zombie ? rgb(mix(color,'#8aa85a',0.55)) : shade(color,0.28);
+    g.lineWidth=Math.max(2,r*0.13); g.strokeStyle=zombie?'#243314':'#2b2b3a';
+    g.beginPath();
+    if(shape===0){ rr(g,-w/2,-h/2,w,h,r*0.4); }
+    else if(shape===1){ g.arc(0,0,r*0.95,0,TAU); }
+    else if(shape===2){ g.moveTo(0,-h/2); g.quadraticCurveTo(w*0.62,-h*0.1,w*0.45,h/2); g.lineTo(-w*0.45,h/2); g.quadraticCurveTo(-w*0.62,-h*0.1,0,-h/2); }
+    else if(shape===3){ rr(g,-w*0.38,-h*0.62,w*0.76,h*1.24,r*0.38); }
+    else { g.moveTo(-w*0.5,h*0.2); g.quadraticCurveTo(-w*0.6,-h*0.5,0,-h*0.5); g.quadraticCurveTo(w*0.6,-h*0.5,w*0.5,h*0.2);
+           g.quadraticCurveTo(w*0.5,h*0.55,0,h*0.55); g.quadraticCurveTo(-w*0.5,h*0.55,-w*0.5,h*0.2); }
+    g.closePath();
+    const grad=g.createLinearGradient(0,-h/2,0,h/2); grad.addColorStop(0,top); grad.addColorStop(1,body); g.fillStyle=grad; g.fill(); g.stroke();
+    // gloss highlight
+    g.fillStyle='rgba(255,255,255,.22)'; g.beginPath(); g.ellipse(-r*0.3,-r*0.42,r*0.42,r*0.22,-0.5,0,TAU); g.fill();
+    if(zombie){ g.fillStyle='rgba(40,60,20,.5)'; g.beginPath(); g.arc(r*0.34,r*0.34,r*0.22,0,TAU); g.arc(-r*0.4,r*0.12,r*0.16,0,TAU); g.fill(); }
+    // eyes
+    const ey=-r*0.12, ex=r*0.32, er=r*0.26;
+    g.fillStyle='#fff'; g.beginPath(); g.arc(-ex,ey,er*(zombie?1.15:1),0,TAU); g.arc(ex,ey,er*(zombie?0.7:1),0,TAU); g.fill();
+    g.fillStyle=zombie?'#7a1b1b':'#2b2b3a';
+    if(zombie){ g.beginPath(); g.arc(-ex+er*0.2,ey+er*0.2,er*0.5,0,TAU); g.arc(ex,ey,er*0.4,0,TAU); g.fill();
+      g.strokeStyle='#243314'; g.lineWidth=r*0.1; g.beginPath(); g.moveTo(-r*0.2,r*0.5); g.lineTo(r*0.25,r*0.55); g.stroke(); }
+    else { g.beginPath(); g.arc(-ex,ey,er*0.5,0,TAU); g.arc(ex,ey,er*0.5,0,TAU); g.fill(); }
   }
-  const body = zombie ? rgb(mix(color,'#62803a',0.55)) : color;
-  const top  = zombie ? rgb(mix(color,'#8aa85a',0.55)) : shade(color,0.28);
-  g.lineWidth=Math.max(2,r*0.13); g.strokeStyle=zombie?'#243314':'#2b2b3a';
-  const w=r*1.5,h=r*1.7;
-  g.beginPath();
-  if(shape===0){ rr(g,-w/2,-h/2,w,h,r*0.4); }
-  else if(shape===1){ g.arc(0,0,r*0.95,0,TAU); }
-  else if(shape===2){ g.moveTo(0,-h/2); g.quadraticCurveTo(w*0.62,-h*0.1,w*0.45,h/2); g.lineTo(-w*0.45,h/2); g.quadraticCurveTo(-w*0.62,-h*0.1,0,-h/2); }
-  else if(shape===3){ rr(g,-w*0.38,-h*0.62,w*0.76,h*1.24,r*0.38); }
-  else { g.moveTo(-w*0.5,h*0.2); g.quadraticCurveTo(-w*0.6,-h*0.5,0,-h*0.5); g.quadraticCurveTo(w*0.6,-h*0.5,w*0.5,h*0.2);
-         g.quadraticCurveTo(w*0.5,h*0.55,0,h*0.55); g.quadraticCurveTo(-w*0.5,h*0.55,-w*0.5,h*0.2); }
-  g.closePath();
-  const grad=g.createLinearGradient(0,-h/2,0,h/2); grad.addColorStop(0,top); grad.addColorStop(1,body); g.fillStyle=grad; g.fill(); g.stroke();
-  // gloss highlight
-  g.fillStyle='rgba(255,255,255,.22)'; g.beginPath(); g.ellipse(-r*0.3,-r*0.42,r*0.42,r*0.22,-0.5,0,TAU); g.fill();
-  if(zombie){ g.fillStyle='rgba(40,60,20,.5)'; g.beginPath(); g.arc(r*0.34,r*0.34,r*0.22,0,TAU); g.arc(-r*0.4,r*0.12,r*0.16,0,TAU); g.fill(); }
-  // eyes
-  const ey=-r*0.12, ex=r*0.32, er=r*0.26;
-  g.fillStyle='#fff'; g.beginPath(); g.arc(-ex,ey,er*(zombie?1.15:1),0,TAU); g.arc(ex,ey,er*(zombie?0.7:1),0,TAU); g.fill();
-  g.fillStyle=zombie?'#7a1b1b':'#2b2b3a';
-  if(zombie){ g.beginPath(); g.arc(-ex+er*0.2,ey+er*0.2,er*0.5,0,TAU); g.arc(ex,ey,er*0.4,0,TAU); g.fill();
-    g.strokeStyle='#243314'; g.lineWidth=r*0.1; g.beginPath(); g.moveTo(-r*0.2,r*0.5); g.lineTo(r*0.25,r*0.55); g.stroke(); }
-  else { g.beginPath(); g.arc(-ex,ey,er*0.5,0,TAU); g.arc(ex,ey,er*0.5,0,TAU); g.fill(); }
   g.restore();
   rings(g,x,y,r,opts);
   nameTag(g,x,y,r,h,opts);
+}
+function drawVideoFace(g,r,videoEl,mirror){
+  g.save();
+  g.beginPath(); g.arc(0,0,r*0.95,0,TAU); g.clip();
+  const vw=videoEl.videoWidth||1, vh=videoEl.videoHeight||1;
+  const side=Math.min(vw,vh), sx=(vw-side)/2, sy=(vh-side)/2, d=r*1.95;
+  if(mirror) g.scale(-1,1);
+  try{ g.drawImage(videoEl,sx,sy,side,side,-d/2,-d/2,d,d); }catch(e){}
+  g.restore();
+  g.strokeStyle='#2b2b3a'; g.lineWidth=Math.max(2,r*0.13); g.beginPath(); g.arc(0,0,r*0.95,0,TAU); g.stroke();
 }
 function drawBot(g,x,y,r,color,opts){
   g.save(); g.translate(x,y); if(opts.alpha!=null) g.globalAlpha=opts.alpha;
@@ -603,8 +617,9 @@ function draw(now){
     for(const p of list){ let pos = (p.id===myId&&pred.set)?{x:pred.x,y:pred.y}:(interpPos(p.id)||{x:p.x,y:p.y});
       const isMe=p.id===myId, zombie=(mode==='zombie'&&p.it&&!p.bt); let alpha=1; if(p.g)alpha=isMe?0.6:0.18;
       const carried=(mode==='ctf' && latest.fl) ? latest.fl.find(f=>f.c===p.id) : null;
+      const vid = (roomVideo && !p.bt) ? videoLiveFor(p.id) : null;
       if(p.b) drawTrail(pos,p);
-      drawAvatar(g,pos.x,pos.y,PLAYER_R,p.c,p.a,{ name:p.n, it:!!p.it, frozen:!!p.fr, shield:!!p.sh, zombie, bot:!!p.bt, alpha, team:p.tm||null, carrying:carried?carried.tm:null }); } }
+      drawAvatar(g,pos.x,pos.y,PLAYER_R,p.c,p.a,{ name:p.n, it:!!p.it, frozen:!!p.fr, shield:!!p.sh, zombie, bot:!!p.bt, alpha, team:p.tm||null, carrying:carried?carried.tm:null, videoEl:vid, mirror:isMe }); } }
   // vignette (screen space)
   g.setTransform(dpr,0,0,dpr,0,0);
   const vg=g.createRadialGradient(VW/2,VH/2,Math.min(VW,VH)*0.35,VW/2,VH/2,Math.max(VW,VH)*0.72);
@@ -812,6 +827,14 @@ function updateMediaButtons(){ const c=$('camBtn'), m=$('micBtn'); if(!c||!m) re
   c.classList.toggle('on',localMedia.camOn); c.textContent=localMedia.camOn?'🎥 On':'🎥 Cam';
   m.classList.toggle('on',localMedia.micOn); m.textContent=localMedia.micOn?'🎙️ On':'🎙️ Mic'; }
 
+function videoLiveFor(id){
+  const wrap=$('vtiles'); if(!wrap) return null;
+  const pid=(id===myId)?'__self__':id;
+  const tile=[...wrap.children].find(c=>c.dataset.pid===pid);
+  if(!tile) return null;
+  const v=tile.querySelector('video');
+  return (v && v.style.display!=='none' && v.readyState>=2) ? v : null;
+}
 function renderTiles(){
   const wrap=$('vtiles'); if(!wrap) return;
   const want=new Map();
