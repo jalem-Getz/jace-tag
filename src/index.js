@@ -158,7 +158,7 @@ export class GameRoom {
         const color = /^#[0-9a-fA-F]{6}$/.test(msg.color || '') ? msg.color : '#e74c3c';
         const avatar = clamp(parseInt(msg.avatar, 10) || 0, 0, 4);
         const p = this.players.get(id) || this.freshPlayer(id);
-        p.name = name; p.color = color; p.avatar = avatar; p.human = true;
+        p.name = name; p.color = color; p.avatar = avatar; p.human = true; p.faceCam = msg.faceCam !== false;
         this.players.set(id, p);
         if (!this.hostId) this.hostId = id;
         this.broadcastLobby();
@@ -226,7 +226,7 @@ export class GameRoom {
       fx: { boost: 0, ghost: 0, shield: 0 },
       lockWith: null, lockUntil: 0,
       itMs: 0, aliveMs: 0, freezes: 0,
-      team: null, found: false, captures: 0, kothMs: 0,
+      team: null, found: false, captures: 0, kothMs: 0, faceCam: true,
       botHeading: Math.random() * Math.PI * 2, botTimer: 0,
     };
   }
@@ -590,7 +590,7 @@ export class GameRoom {
         id: p.id, n: p.name, c: p.color, a: p.avatar,
         x: Math.round(p.x), y: Math.round(p.y),
         it: p.isIt ? 1 : 0, fr: p.frozen ? 1 : 0, ro: p.role, bt: p.bot ? 1 : 0,
-        tm: p.team || null, fd: p.found ? 1 : 0,
+        tm: p.team || null, fd: p.found ? 1 : 0, fc: p.faceCam ? 1 : 0,
         b: p.fx.boost > now ? 1 : 0, g: p.fx.ghost > now ? 1 : 0, sh: p.fx.shield > now ? 1 : 0,
       })),
       pu: this.powerups.filter(p => p.active).map(p => ({ i: p.id, x: p.x, y: p.y, t: p.type })),

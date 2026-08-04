@@ -160,6 +160,7 @@
     <div class="swatches" id="swatches"></div>
     <div class="lab">Character</div>
     <div class="avatars" id="avatars"></div>
+    <label class="vchk"><input type="checkbox" id="faceCamChk"> 📷 Use my camera as my avatar's face <span class="vhint">(only when video chat is on)</span></label>
     <div class="lab" id="codeLab">Join a game</div>
     <input class="txt" id="codeInput" maxlength="4" placeholder="CODE" style="text-transform:uppercase; letter-spacing:6px;">
     <div class="row"><button class="btn" id="joinBtn">JOIN GAME</button></div>
@@ -254,7 +255,7 @@ function shade(c,amt){const a=hx(c),t=amt<0?0:255,k=Math.abs(amt);return rgb([a[
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 
 // ---------- profile ----------
-let profile={ name:'', color:PALETTE[0], avatar:0 };
+let profile={ name:'', color:PALETTE[0], avatar:0, faceCam:true };
 try{ Object.assign(profile, JSON.parse(localStorage.getItem('jacetag')||'{}')); }catch(e){}
 function saveProfile(){ try{ localStorage.setItem('jacetag',JSON.stringify(profile)); }catch(e){} }
 
@@ -420,6 +421,8 @@ function renderAvatarPicker(){ avWrap.innerHTML='';
   AVATAR_NAMES.forEach((nm,i)=>{ const b=document.createElement('canvas'); b.width=56; b.height=56; b.className='av'+(i===profile.avatar?' on':'');
     drawAvatar(b.getContext('2d'),28,30,16,profile.color,i,{}); b.title=nm; b.onclick=()=>{ profile.avatar=i; renderAvatarPicker(); }; avWrap.appendChild(b); }); }
 renderAvatarPicker();
+$('faceCamChk').checked = profile.faceCam!==false;
+$('faceCamChk').addEventListener('change', e=>{ profile.faceCam = e.target.checked; });
 
 const urlCode=(new URLSearchParams(location.search).get('room')||'').toUpperCase();
 if(/^[A-Z0-9]{4}$/.test(urlCode)) $('codeInput').value=urlCode;
@@ -443,7 +446,7 @@ const snaps=[]; const RENDER_DELAY=95;
 let gameMode='lobby';
 function connect(code){ roomCode=code; const proto=location.protocol==='https:'?'wss':'ws';
   ws=new WebSocket(proto+'://'+location.host+'/ws?room='+code);
-  ws.onopen=()=>send({t:'join',name:profile.name,color:profile.color,avatar:profile.avatar});
+  ws.onopen=()=>send({t:'join',name:profile.name,color:profile.color,avatar:profile.avatar,faceCam:!!profile.faceCam});
   ws.onmessage=e=>{ let m; try{m=JSON.parse(e.data);}catch(_){return;} handle(m); };
   ws.onclose=()=>{ teardownMedia(); showConnWarn('Disconnected'); };
   ws.onerror=()=>showConnWarn('Connection problem');
@@ -617,7 +620,7 @@ function draw(now){
     for(const p of list){ let pos = (p.id===myId&&pred.set)?{x:pred.x,y:pred.y}:(interpPos(p.id)||{x:p.x,y:p.y});
       const isMe=p.id===myId, zombie=(mode==='zombie'&&p.it&&!p.bt); let alpha=1; if(p.g)alpha=isMe?0.6:0.18;
       const carried=(mode==='ctf' && latest.fl) ? latest.fl.find(f=>f.c===p.id) : null;
-      const vid = (roomVideo && !p.bt) ? videoLiveFor(p.id) : null;
+      const vid = (roomVideo && !p.bt && p.fc) ? videoLiveFor(p.id) : null;
       if(p.b) drawTrail(pos,p);
       drawAvatar(g,pos.x,pos.y,PLAYER_R,p.c,p.a,{ name:p.n, it:!!p.it, frozen:!!p.fr, shield:!!p.sh, zombie, bot:!!p.bt, alpha, team:p.tm||null, carrying:carried?carried.tm:null, videoEl:vid, mirror:isMe }); } }
   // vignette (screen space)
